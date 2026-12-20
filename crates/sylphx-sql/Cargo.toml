@@ -1,0 +1,14 @@
+[package]
+name = "sylphx-sql"
+description = "Pure-Rust PostgreSQL SQL lexer and AST parser with zero unsafe code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sylphx-pg-error = { path = "../sylphx-pg-error", version = "0.1.0" }
+
+[lints]
+workspace = true

@@ -1,0 +1,98 @@
+# Sylphx Migrate
+
+Zero-lock-in, pure-Rust PostgreSQL schema migration engine, AST lock-safety linter, online zero-downtime DDL planner, shadow dry-run proof verifier, and native MCP stdio server.
+
+- **100% Apache-2.0 Open Source, Zero Vendor Lock-in:** Plain SQL files on disk. Connects over standard PostgreSQL Wire Protocol v3 (TLS 1.3 + SCRAM-SHA-256-PLUS) to **any** PostgreSQL 14–18 database (local Docker, AWS RDS, Neon, Supabase, CloudNativePG, self-hosted PG, or Sylphx Data). No Sylphx account, no API key, no proprietary HCL/DSL.
+- **Pure Rust (`#![forbid(unsafe_code)]`):** Single binary with zero C FFI (`libpq`), zero Go runtime, and 100% public `crates.io` permissive OSS dependencies.
+- **Agent-Native First (CLI + Live MCP Stdio Server):** Deterministic `--json` output, clean exit codes, zero interactive prompts, and a built-in JSON-RPC 2.0 MCP server (`sylphx-migrate mcp`, protocol `2025-03-26`) for Claude Code, Codex, Cursor, and Spiron.
+- **Pure-Rust PG Lock-Safety AST Linter (`audit`):** Powered by `sylphx-sql` — catches `SET NOT NULL` full table scans (`MIG110`), `ADD COLUMN ... NOT NULL` without constant `DEFAULT`, volatile column defaults (`MIG112`), `GENERATED ... STORED` rewrites (`MIG102`), non-concurrent index creation/deletion (`MIG104`/`MIG105`), table/column renames (`MIG111`), `ALTER COLUMN TYPE` rewrites (`MIG102`), `ADD PRIMARY KEY`/`UNIQUE` without `USING INDEX` (`MIG115`), `ADD FOREIGN KEY`/`CHECK` without `NOT VALID` (`MIG103`), `REINDEX`/`REFRESH MATERIALIZED VIEW` locks, `SET UNLOGGED`, `LOCK TABLE`/`TRUNCATE`/`CLUSTER`/`VACUUM FULL`, and schema type hygiene (`char(n)`, `timestamp`, `money`, 32-bit PKs).
+- **Online DDL Planning & Shadow Proof:** 6-stage Expand / Dual-Write / Batched Backfill / Validate / Atomic Swap / Contract planning (`online-plan`) and isolated shadow dry-run proofs emitting deterministic SHA-256 receipts (`prove`).
+- **Legacy Migration Interop:**
+  - **Live Database Ledger Takeover** (cryptographically verifies applied DB ledger rows before adopting without replay): `import-atlas`, `import-sqlx`, `import-sha256`.
+  - **Offline Checksum Preview** (verifies local migration journals/files & SHA-256 digests without mutating the database): `import-drizzle`, `import-prisma`.
+
+## Command & Dialect Support Matrix
+
+| Command | PostgreSQL 14–18 (Live Wire) | MySQL / SQLite (Offline Planning) |
+| --- | --- | --- |
+| `audit`, `lint` | Full AST lock-safety & admission checks | Basic SQL parsing |
+| `diff`, `online-plan` | Full declarative diff & 6-stage online plans | Declarative diff via `--dialect mysql|sqlite` |
+| `plan`, `apply`, `prove`, `preflight`, `reconcile-concurrent-index` | Full live PostgreSQL Wire v3 execution | PostgreSQL only |
+| `import-atlas`, `import-sqlx`, `import-sha256` | Live cryptographic ledger takeover | PostgreSQL only |
+| `import-drizzle`, `import-prisma` | Offline directory & SHA-256 preview | Offline directory & SHA-256 preview |
+| `mcp` | Live JSON-RPC 2.0 stdio server (6 executable tools) | Same (offline tools + live PG `migrate_prove`) |
+
+## Quick Start (Reproducible End-to-End)
+
+### 1. Install (Source or Verified Release Tarball)
+
+```sh
+# Build from source (requires Rust 1.91+)
+git clone https://github.com/SylphxAI/sylphx-migrate.git
+cd sylphx-migrate
+cargo install --locked --path crates/sylphx-migrate
+
+# Or download a prebuilt release tarball (bundles binary + LICENSE + THIRD_PARTY_NOTICES.txt)
+# and verify its SHA-256 digest against SHA256SUMS from GitHub Releases:
+sha256sum -c SHA256SUMS
+tar -xzf sylphx-migrate-linux-amd64.tar.gz
+./sylphx-migrate-linux-amd64/sylphx-migrate --version
+```
+
+### 2. Audit SQL Offline (Zero Database Required)
+
+```sh
+mkdir -p ./migrations
+cat <<'SQL' > ./migrations/20261220000001_create_users.sql
+CREATE TABLE users (
+  id bigint PRIMARY KEY,
+  email text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+SQL
+
+sylphx-migrate audit --dir ./migrations --json
+sylphx-migrate lint --dir ./migrations
+```
+
+### 3. Plan, Apply & Shadow-Prove Against Any PostgreSQL Database
+
+```sh
+# Start a disposable local Postgres 17/18 if needed:
+# docker run --rm -d --name pg-test -e POSTGRES_PASSWORD=devpass -p 5432:5432 postgres:18
+export PGPASSWORD=devpass
+
+# Loopback (127.0.0.1) allows SCRAM-SHA-256 without TLS; remote hosts require --tls-ca-cert and --tls-server-name.
+# Initial plan on an unbootstrapped database exits with code 3 (NOT_BOOTSTRAPPED)
+sylphx-migrate plan --dir ./migrations --addr 127.0.0.1:5432 --user postgres --database postgres --password-env PGPASSWORD
+
+# Apply pending migrations into _sylphx_migrate.schema_migrations
+sylphx-migrate apply --dir ./migrations --addr 127.0.0.1:5432 --user postgres --database postgres --password-env PGPASSWORD
+
+# Prove against a separate disposable shadow database
+sylphx-migrate prove --dir ./migrations --shadow-url "postgres://postgres:${PGPASSWORD}@127.0.0.1:5432/shadow_db" --json
+```
+
+### 4. Start the Native MCP Server (Claude Code / Cursor / Codex / Spiron)
+
+```sh
+sylphx-migrate mcp
+```
+
+Advertises 6 live-executable JSON-RPC 2.0 tools: `migrate_audit_sql`, `migrate_lint`, `migrate_diff`, `migrate_online_plan`, `migrate_prove`, and `migrate_import_preview`.
+
+## Workspace Crates
+
+- `crates/sylphx-pg-error`: Pure-Rust PostgreSQL SQLSTATE & error types (`std`-only).
+- `crates/sylphx-sql`: Pure-Rust PostgreSQL SQL lexer & AST parser.
+- `crates/sylphx-pgwire`: Pure-Rust PostgreSQL Wire Protocol v3 codec, logical replication framing, TLS 1.3 (`rustls`), and SCRAM-SHA-256-PLUS.
+- `crates/sylphx-migrate`: Core migration engine, ledger (`_sylphx_migrate.schema_migrations`), AST lock-safety auditor, online DDL planner, legacy importers, CLI, and MCP server.
+
+## Architecture & Compatibility Notes
+
+- See [`docs/adr/0001-zero-lock-in-three-layer-boundary.md`](docs/adr/0001-zero-lock-in-three-layer-boundary.md) for the strict zero-lock-in three-layer boundary.
+- Inline destructive-change approval comments support both `-- sylphx-migrate:approve` and legacy `-- data-migrate:approve` spelling for compatibility with existing migration files.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Prebuilt binary archives include `LICENSE` and `THIRD_PARTY_NOTICES.txt`.

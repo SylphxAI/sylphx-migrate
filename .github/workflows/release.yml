@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Verify CI before release
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: [ci]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: sylphx-migrate-linux-amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: sylphx-migrate-linux-arm64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: sylphx-migrate-darwin-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin sylphx-migrate
+      - name: Verify native binary & stage licensed tarball
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/sylphx-migrate"
+          chmod +x "$BIN"
+          "$BIN" --version
+          STAGE="stage/${{ matrix.asset }}"
+          mkdir -p "$STAGE" dist
+          cp "$BIN" "$STAGE/sylphx-migrate"
+          cp LICENSE "$STAGE/LICENSE"
+          cp NOTICE "$STAGE/NOTICE"
+          python3 - "$STAGE/THIRD_PARTY_NOTICES.txt" <<'PY'
+          import json, pathlib, subprocess, sys
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version=1", "--locked"], text=True))
+          lines = ["Sylphx Migrate - Third-Party Open-Source Notices", "=" * 52, ""]
+          for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
+              if pkg.get("source"):
+                  lines.append(f"{pkg['name']} {pkg['version']} | License: {pkg.get('license', 'UNKNOWN')} | {pkg.get('repository') or pkg.get('homepage') or ''}")
+          pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
+          PY
+          tar -czf "dist/${{ matrix.asset }}.tar.gz" -C stage "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify all 3 licensed archives & generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          for expected in sylphx-migrate-linux-amd64.tar.gz sylphx-migrate-linux-arm64.tar.gz sylphx-migrate-darwin-arm64.tar.gz; do
+            test -s "$expected" || { echo "Missing or empty asset: $expected"; exit 1; }
+            tar -tzf "$expected" | grep -q "/LICENSE$"
+            tar -tzf "$expected" | grep -q "/NOTICE$"
+            tar -tzf "$expected" | grep -q "/THIRD_PARTY_NOTICES.txt$"
+          done
+          COUNT=$(ls -1 sylphx-migrate-*.tar.gz | wc -l)
+          test "$COUNT" -eq 3
+          sha256sum sylphx-migrate-*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/sylphx-migrate-*.tar.gz
+            dist/SHA256SUMS

@@ -1,0 +1,25 @@
+[package]
+name = "sylphx-migrate"
+description = "Zero-lock-in, pure-Rust PostgreSQL and multi-dialect schema migration engine, AST lock-safety linter, online DDL planner, shadow proof verifier, and native MCP server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "sylphx-migrate"
+path = "src/main.rs"
+
+[dependencies]
+ctrlc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sylphx-pgwire = { path = "../sylphx-pgwire", version = "0.1.0" }
+sylphx-sql = { path = "../sylphx-sql", version = "0.1.0" }
+
+[lints]
+workspace = true

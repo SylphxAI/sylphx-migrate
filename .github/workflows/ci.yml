@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Unit Tests & Supply Chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify public crates.io-only supply chain & permissive OSS licenses
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, subprocess
+          lock = pathlib.Path("Cargo.lock").read_text()
+          bad_src = [l for l in lock.splitlines() if l.strip().startswith("source =") and "crates.io-index" not in l]
+          assert not bad_src, f"Non-crates.io dependency source found: {bad_src}"
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version=1", "--locked"], text=True))
+          disallowed = re.compile(r"\b(GPL|AGPL|LGPL|SSPL|BSL|BUSL|PROPRIETARY)\b", re.I)
+          for pkg in meta["packages"]:
+              lic = pkg.get("license") or ""
+              assert lic, f"Missing SPDX license on {pkg['name']} {pkg['version']}"
+              assert not disallowed.search(lic), f"Disallowed copyleft/proprietary license on {pkg['name']}: {lic}"
+          print(f"Supply-chain & license check PASS ({len(meta['packages'])} packages)")
+          PY
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  live-postgres-e2e:
+    name: Live PostgreSQL ${{ matrix.pg }} E2E & MCP Handshake
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["17", "18"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: sylphx_ci_password
+          POSTGRES_DB: app_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build sylphx-migrate binary
+        run: cargo build --locked --bin sylphx-migrate
+      - name: Run live PG plan -> apply -> idempotence -> prove -> MCP E2E
+        env:
+          PGPASSWORD: sylphx_ci_password
+        run: |
+          set -euo pipefail
+          BIN="./target/debug/sylphx-migrate"
+          "$BIN" --version
+
+          mkdir -p /tmp/e2e-migs
+          cat <<'SQL' > /tmp/e2e-migs/20261220000001_create_items.sql
+          CREATE TABLE app_items (
+            id bigint PRIMARY KEY,
+            name text NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now()
+          );
+          SQL
+
+          "$BIN" lint --dir /tmp/e2e-migs
+          "$BIN" audit --dir /tmp/e2e-migs --json > /tmp/audit.json
+
+          set +e
+          PLAN1=$("$BIN" plan --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD)
+          PLAN_RC=$?
+          set -e
+          echo "$PLAN1"
+          test "$PLAN_RC" -eq 3 -o "$PLAN_RC" -eq 0
+          echo "$PLAN1" | grep -q "already_applied=0 pending=1"
+
+          "$BIN" apply --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD
+          COUNT=$(psql -h 127.0.0.1 -U postgres -d app_test -tAc "SELECT count(*) FROM _sylphx_migrate.schema_migrations WHERE version = 20261220000001 AND completed = true;")
+          test "$COUNT" -eq 1
+          psql -h 127.0.0.1 -U postgres -d app_test -c "INSERT INTO app_items (id, name) VALUES (1, 'verified');"
+
+          # Idempotence: replay of CREATE TABLE without IF NOT EXISTS would hard-fail, and re-plan must show 0 pending
+          PLAN2=$("$BIN" plan --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD)
+          echo "$PLAN2"
+          echo "$PLAN2" | grep -q "already_applied=1 pending=0"
+          "$BIN" apply --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD
+
+          # Isolated shadow dry-run proof on a fresh disposable database
+          psql -h 127.0.0.1 -U postgres -d app_test -c "CREATE DATABASE shadow_proof_db;"
+          "$BIN" prove --dir /tmp/e2e-migs --shadow-url "postgres://postgres:${PGPASSWORD}@127.0.0.1:5432/shadow_proof_db" --json > /tmp/prove.json
+          python3 -c "import json; d=json.load(open('/tmp/prove.json')); assert d.get('passed') is True, d; print('prove ok:', d.get('receipt_sha256'))"
+
+          # Live MCP JSON-RPC 2.0 handshake, notification silence, 6 tools, tools/call
+          python3 - "$BIN" <<'PY'
+          import json, subprocess, sys
+          bin_path = sys.argv[1]
+          msgs = [
+              {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}},
+              {"jsonrpc":"2.0","method":"notifications/initialized"},
+              {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
+              {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"migrate_audit_sql","arguments":{"sql":"CREATE INDEX idx_bad ON users(email);"}}},
+              {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"migrate_diff","arguments":{"current_sql":"CREATE TABLE t(id bigint PRIMARY KEY);","desired_sql":"CREATE TABLE t(id bigint PRIMARY KEY, email text NOT NULL);"}}},
+          ]
+          p = subprocess.run([bin_path, "mcp"], input="\n".join(json.dumps(m) for m in msgs) + "\n", text=True, capture_output=True, check=True)
+          lines = [json.loads(l) for l in p.stdout.splitlines() if l.strip()]
+          assert len(lines) == 4, f"Expected 4 replies, got {len(lines)}"
+          assert lines[0]["id"] == 1 and lines[0]["result"]["protocolVersion"] == "2025-03-26"
+          assert lines[1]["id"] == 2 and len(lines[1]["result"]["tools"]) == 6
+          audit_res = json.loads(lines[2]["result"]["content"][0]["text"])
+          assert audit_res["errors"] >= 1 and any(f["code"] == "MIG104" for f in audit_res["findings"])
+          diff_res = json.loads(lines[3]["result"]["content"][0]["text"])
+          assert len(diff_res["ops"]) == 1 and diff_res["ops"][0]["lock"]["requires_online_ddl"] is True
+          print("MCP JSON-RPC 2.0 E2E PASS")
+          PY

@@ -1,0 +1,2140 @@
+//! Declarative desired-state plain-SQL Schema AST and lock-safe semantic diff engine.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    path::Path,
+};
+
+use sylphx_sql::{
+    Statement,
+    ast::TypeName,
+    ast_ddl::{
+        AlterAction, Column, Constraint, ConstraintKind, CreateIndex, CreateSequence, CreateTable,
+        Ddl, IdentityGeneration, ObjectKind, Policy, Principal, SequenceOption, SequenceType,
+        TableElement,
+    },
+    ast_query::Query,
+    deparse::{deparse, deparse_expression},
+    parse_sql,
+};
+
+use crate::{
+    ContentHash, MigrateError, SafetyViolation, SqlLintOptions,
+    dialect::{DialectKind, LockClassification, RenderedStatement, dialect_for},
+    json::{JsonValue, insert, sha256_hex},
+};
+
+/// Schema-qualified object identity (`schema.name`), defaulting unqualified names to `public`.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct QualifiedName {
+    /// Namespace name (`"public"` by default).
+    pub schema: String,
+    /// Unqualified relation/type/sequence/view identifier.
+    pub name: String,
+}
+
+impl QualifiedName {
+    /// Constructs a qualified name from an explicit schema and object identifier.
+    #[must_use]
+    pub fn new(schema: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            schema: schema.into(),
+            name: name.into(),
+        }
+    }
+
+    /// Resolves a dotted AST name into a [`QualifiedName`] using `default_schema` when unqualified.
+    #[must_use]
+    pub fn from_parts(parts: &[String], default_schema: &str) -> Self {
+        match parts {
+            [name] => Self::new(default_schema, name.clone()),
+            [schema, name] => Self::new(schema.clone(), name.clone()),
+            _ if parts.len() >= 2 => Self::new(
+                parts[parts.len() - 2].clone(),
+                parts[parts.len() - 1].clone(),
+            ),
+            _ => Self::new(default_schema, String::new()),
+        }
+    }
+}
+
+impl fmt::Display for QualifiedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.schema, self.name)
+    }
+}
+
+/// Canonical normalized SQL column type independent of vendor aliases.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ColumnType {
+    /// Canonical lowercase base type name (e.g. `integer`, `bigint`, `text`, `timestamptz`).
+    pub canonical: String,
+    /// Normalized precision/scale/length modifiers.
+    pub modifiers: Vec<String>,
+    /// Array dimensionality (`0` for scalar columns).
+    pub array_dims: usize,
+}
+
+impl ColumnType {
+    /// Normalizes a parsed [`TypeName`] into a canonical [`ColumnType`].
+    #[must_use]
+    pub fn from_ast(ty: &TypeName) -> Self {
+        let base_raw = ty.name.join(".").to_ascii_lowercase();
+        let base_stripped = base_raw.strip_prefix("pg_catalog.").unwrap_or(&base_raw);
+        let with_tz = ty
+            .suffix
+            .is_some_and(|s| s.eq_ignore_ascii_case("WITH TIME ZONE"));
+        let canonical = match base_stripped {
+            "int" | "int4" | "integer" => "integer",
+            "int8" | "bigint" => "bigint",
+            "int2" | "smallint" => "smallint",
+            "bool" | "boolean" => "boolean",
+            "float8" | "double precision" => "double precision",
+            "float4" | "real" => "real",
+            "decimal" | "numeric" => "numeric",
+            "character varying" | "varchar" => "varchar",
+            "character" | "char" | "bpchar" => "char",
+            "timestamptz" => "timestamptz",
+            "timestamp" if with_tz => "timestamptz",
+            "timestamp" => "timestamp",
+            "timetz" => "timetz",
+            "time" if with_tz => "timetz",
+            "time" => "time",
+            other => other,
+        }
+        .to_owned();
+        let modifiers = ty.modifiers.iter().map(deparse_expression).collect();
+        Self {
+            canonical,
+            modifiers,
+            array_dims: ty.array.len(),
+        }
+    }
+
+    /// Formats canonical SQL type string (PostgreSQL canonical spelling).
+    #[must_use]
+    pub fn canonical_sql(&self) -> String {
+        let mut s = if self.modifiers.is_empty() {
+            self.canonical.clone()
+        } else {
+            format!("{}({})", self.canonical, self.modifiers.join(", "))
+        };
+        for _ in 0..self.array_dims {
+            s.push_str("[]");
+        }
+        s
+    }
+}
+
+/// Normalized table column definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ColumnDef {
+    /// Column name.
+    pub name: String,
+    /// Normalized column type.
+    pub ty: ColumnType,
+    /// Whether `NULL` values are permitted.
+    pub nullable: bool,
+    /// Canonical deparsed `DEFAULT` expression, if any.
+    pub default_sql: Option<String>,
+    /// Normalized identity clause (`GENERATED ALWAYS AS IDENTITY` / `GENERATED BY DEFAULT AS IDENTITY`).
+    pub identity: Option<String>,
+    /// Canonical generated-column expression, if any.
+    pub generated_sql: Option<String>,
+}
+
+impl ColumnDef {
+    /// Returns true if the column's default expression appears non-constant/volatile.
+    #[must_use]
+    pub fn is_volatile_default(&self) -> bool {
+        let Some(expr) = &self.default_sql else {
+            return false;
+        };
+        let lower = expr.to_ascii_lowercase();
+        lower.contains('(') && !lower.starts_with("'-") && !lower.starts_with('\'')
+    }
+
+    /// Converts column definition into canonical JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(&mut obj, "name", self.name.as_str());
+        insert(&mut obj, "type", self.ty.canonical_sql());
+        insert(&mut obj, "nullable", self.nullable);
+        insert(&mut obj, "default_sql", self.default_sql.as_deref());
+        insert(&mut obj, "identity", self.identity.as_deref());
+        insert(&mut obj, "generated_sql", self.generated_sql.as_deref());
+        JsonValue::Object(obj)
+    }
+}
+
+/// Normalized constraint semantics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConstraintKindDef {
+    /// `PRIMARY KEY (cols...)`.
+    PrimaryKey {
+        /// Ordered key column names.
+        columns: Vec<String>,
+    },
+    /// `UNIQUE [NULLS NOT DISTINCT] (cols...)`.
+    Unique {
+        /// Ordered key column names.
+        columns: Vec<String>,
+        /// Whether `NULL` values compare as equal.
+        nulls_not_distinct: bool,
+    },
+    /// `CHECK (expr)`.
+    Check {
+        /// Normalized predicate SQL.
+        expr_sql: String,
+    },
+    /// `FOREIGN KEY (cols...) REFERENCES ref_table (ref_cols...)`.
+    ForeignKey {
+        /// Local column names.
+        columns: Vec<String>,
+        /// Referenced target table.
+        ref_table: QualifiedName,
+        /// Referenced target column names.
+        ref_columns: Vec<String>,
+        /// Optional `ON DELETE` action.
+        on_delete: Option<String>,
+        /// Optional `ON UPDATE` action.
+        on_update: Option<String>,
+    },
+}
+
+/// Normalized table-level constraint definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConstraintDef {
+    /// Deterministic constraint name.
+    pub name: String,
+    /// Constraint specification.
+    pub kind: ConstraintKindDef,
+}
+
+impl ConstraintDef {
+    /// Converts constraint definition into canonical JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(&mut obj, "name", self.name.as_str());
+        match &self.kind {
+            ConstraintKindDef::PrimaryKey { columns } => {
+                insert(&mut obj, "kind", "primary_key");
+                insert(&mut obj, "columns", columns.clone());
+            }
+            ConstraintKindDef::Unique {
+                columns,
+                nulls_not_distinct,
+            } => {
+                insert(&mut obj, "kind", "unique");
+                insert(&mut obj, "columns", columns.clone());
+                insert(&mut obj, "nulls_not_distinct", *nulls_not_distinct);
+            }
+            ConstraintKindDef::Check { expr_sql } => {
+                insert(&mut obj, "kind", "check");
+                insert(&mut obj, "expr_sql", expr_sql.as_str());
+            }
+            ConstraintKindDef::ForeignKey {
+                columns,
+                ref_table,
+                ref_columns,
+                on_delete,
+                on_update,
+            } => {
+                insert(&mut obj, "kind", "foreign_key");
+                insert(&mut obj, "columns", columns.clone());
+                insert(&mut obj, "ref_table", ref_table.to_string());
+                insert(&mut obj, "ref_columns", ref_columns.clone());
+                insert(&mut obj, "on_delete", on_delete.as_deref());
+                insert(&mut obj, "on_update", on_update.as_deref());
+            }
+        }
+        JsonValue::Object(obj)
+    }
+}
+
+/// Normalized index key specification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexKeyDef {
+    /// Canonical key column or expression SQL.
+    pub expr_sql: String,
+    /// `Some(true)` for `DESC`, `Some(false)` for `ASC`, `None` for default.
+    pub descending: Option<bool>,
+    /// `Some(true)` for `NULLS FIRST`, `Some(false)` for `NULLS LAST`, `None` for default.
+    pub nulls_first: Option<bool>,
+}
+
+/// Normalized index definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexDef {
+    /// Index name.
+    pub name: String,
+    /// Whether the index enforces uniqueness.
+    pub unique: bool,
+    /// Access method (`btree`, `gin`, `gist`, `hash`, `brin`).
+    pub method: String,
+    /// Ordered index key definitions.
+    pub keys: Vec<IndexKeyDef>,
+    /// Non-key `INCLUDE` columns.
+    pub include: Vec<String>,
+    /// Optional partial index `WHERE` predicate.
+    pub predicate_sql: Option<String>,
+}
+
+impl IndexDef {
+    /// Converts index definition into canonical JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(&mut obj, "name", self.name.as_str());
+        insert(&mut obj, "unique", self.unique);
+        insert(&mut obj, "method", self.method.as_str());
+        insert(
+            &mut obj,
+            "keys",
+            self.keys
+                .iter()
+                .map(|k| {
+                    let mut ko = JsonValue::object();
+                    insert(&mut ko, "expr_sql", k.expr_sql.as_str());
+                    insert(&mut ko, "descending", k.descending);
+                    insert(&mut ko, "nulls_first", k.nulls_first);
+                    JsonValue::Object(ko)
+                })
+                .collect::<Vec<_>>(),
+        );
+        insert(&mut obj, "include", self.include.clone());
+        insert(&mut obj, "predicate_sql", self.predicate_sql.as_deref());
+        JsonValue::Object(obj)
+    }
+}
+
+/// Normalized row-level security policy definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyDef {
+    /// Policy name.
+    pub name: String,
+    /// `true` for `PERMISSIVE`, `false` for `RESTRICTIVE`.
+    pub permissive: bool,
+    /// SQL command scope (`ALL`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`).
+    pub command: String,
+    /// Target role names (`["PUBLIC"]` if omitted or public).
+    pub roles: Vec<String>,
+    /// `USING (...)` predicate SQL.
+    pub using_sql: Option<String>,
+    /// `WITH CHECK (...)` predicate SQL.
+    pub check_sql: Option<String>,
+}
+
+impl PolicyDef {
+    /// Converts policy definition into canonical JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(&mut obj, "name", self.name.as_str());
+        insert(&mut obj, "permissive", self.permissive);
+        insert(&mut obj, "command", self.command.as_str());
+        insert(&mut obj, "roles", self.roles.clone());
+        insert(&mut obj, "using_sql", self.using_sql.as_deref());
+        insert(&mut obj, "check_sql", self.check_sql.as_deref());
+        JsonValue::Object(obj)
+    }
+}
+
+/// Normalized table model including columns, constraints, indexes, RLS flags, and policies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableDef {
+    /// Qualified table name.
+    pub name: QualifiedName,
+    /// Ordered column definitions.
+    pub columns: Vec<ColumnDef>,
+    /// Named constraints sorted deterministically.
+    pub constraints: BTreeMap<String, ConstraintDef>,
+    /// Explicit indexes attached to this table.
+    pub indexes: BTreeMap<String, IndexDef>,
+    /// Whether `ENABLE ROW LEVEL SECURITY` is active.
+    pub rls_enabled: bool,
+    /// Whether `FORCE ROW LEVEL SECURITY` is active.
+    pub rls_forced: bool,
+    /// Whether the table is tenant-scoped via column conventions or `-- data-migrate:tenant-scoped`.
+    pub tenant_scoped: bool,
+    /// Row-level security policies defined on this table.
+    pub policies: BTreeMap<String, PolicyDef>,
+}
+
+impl TableDef {
+    /// Returns the ordered primary key column names, if any.
+    #[must_use]
+    pub fn primary_key_columns(&self) -> Vec<String> {
+        self.constraints
+            .values()
+            .find_map(|c| match &c.kind {
+                ConstraintKindDef::PrimaryKey { columns } => Some(columns.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Finds a column by name (exact case-folded equality).
+    #[must_use]
+    pub fn column(&self, name: &str) -> Option<&ColumnDef> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+
+    /// Converts table definition into canonical JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(&mut obj, "name", self.name.to_string());
+        insert(
+            &mut obj,
+            "columns",
+            self.columns
+                .iter()
+                .map(ColumnDef::to_json_value)
+                .collect::<Vec<_>>(),
+        );
+        insert(
+            &mut obj,
+            "constraints",
+            self.constraints
+                .values()
+                .map(ConstraintDef::to_json_value)
+                .collect::<Vec<_>>(),
+        );
+        insert(
+            &mut obj,
+            "indexes",
+            self.indexes
+                .values()
+                .map(IndexDef::to_json_value)
+                .collect::<Vec<_>>(),
+        );
+        insert(&mut obj, "rls_enabled", self.rls_enabled);
+        insert(&mut obj, "rls_forced", self.rls_forced);
+        insert(&mut obj, "tenant_scoped", self.tenant_scoped);
+        insert(
+            &mut obj,
+            "policies",
+            self.policies
+                .values()
+                .map(PolicyDef::to_json_value)
+                .collect::<Vec<_>>(),
+        );
+        JsonValue::Object(obj)
+    }
+}
+
+/// Normalized PostgreSQL `CREATE TYPE ... AS ENUM` definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnumDef {
+    /// Qualified enum type name.
+    pub name: QualifiedName,
+    /// Ordered enum labels.
+    pub labels: Vec<String>,
+}
+
+/// Normalized `CREATE SEQUENCE` definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SequenceDef {
+    /// Qualified sequence name.
+    pub name: QualifiedName,
+    /// Optional integer type (`smallint`, `integer`, `bigint`).
+    pub data_type: Option<String>,
+    /// `INCREMENT BY`.
+    pub increment: Option<i64>,
+    /// `MINVALUE`.
+    pub min_value: Option<i64>,
+    /// `MAXVALUE`.
+    pub max_value: Option<i64>,
+    /// `START WITH`.
+    pub start: Option<i64>,
+    /// `CACHE`.
+    pub cache: Option<i64>,
+    /// `CYCLE`.
+    pub cycle: bool,
+}
+
+/// Normalized `CREATE VIEW` definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ViewDef {
+    /// Qualified view name.
+    pub name: QualifiedName,
+    /// Explicit view column aliases, if any.
+    pub columns: Vec<String>,
+    /// Canonical deparsed defining query SQL.
+    pub query_sql: String,
+}
+
+/// Canonical normalized database schema AST independent of vendor lock-in.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SchemaModel {
+    /// Explicit non-`public` schemas.
+    pub schemas: BTreeSet<String>,
+    /// Enumerated types keyed by qualified name.
+    pub enums: BTreeMap<QualifiedName, EnumDef>,
+    /// Sequences keyed by qualified name.
+    pub sequences: BTreeMap<QualifiedName, SequenceDef>,
+    /// Tables keyed by qualified name.
+    pub tables: BTreeMap<QualifiedName, TableDef>,
+    /// Views keyed by qualified name.
+    pub views: BTreeMap<QualifiedName, ViewDef>,
+    /// Supplemental column rename hints (`table -> (old, new)`).
+    pub rename_hints: BTreeMap<QualifiedName, Vec<(String, String)>>,
+}
+
+impl SchemaModel {
+    /// Creates an empty [`SchemaModel`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Computes a deterministic SHA-256 digest of the canonical schema AST.
+    #[must_use]
+    pub fn digest_sha256(&self) -> ContentHash {
+        let hex = sha256_hex(self.to_json_value().to_canonical_string().as_bytes());
+        ContentHash::parse_hex(&hex).expect("sha256_hex always emits 64 lowercase hex digits")
+    }
+
+    /// Serializes the normalized schema AST as deterministic JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(
+            &mut obj,
+            "schemas",
+            self.schemas.iter().cloned().collect::<Vec<_>>(),
+        );
+        insert(
+            &mut obj,
+            "enums",
+            self.enums
+                .values()
+                .map(|e| {
+                    let mut eo = JsonValue::object();
+                    insert(&mut eo, "name", e.name.to_string());
+                    insert(&mut eo, "labels", e.labels.clone());
+                    JsonValue::Object(eo)
+                })
+                .collect::<Vec<_>>(),
+        );
+        insert(
+            &mut obj,
+            "sequences",
+            self.sequences
+                .values()
+                .map(|s| {
+                    let mut so = JsonValue::object();
+                    insert(&mut so, "name", s.name.to_string());
+                    insert(&mut so, "data_type", s.data_type.as_deref());
+                    insert(&mut so, "increment", s.increment);
+                    insert(&mut so, "min_value", s.min_value);
+                    insert(&mut so, "max_value", s.max_value);
+                    insert(&mut so, "start", s.start);
+                    insert(&mut so, "cache", s.cache);
+                    insert(&mut so, "cycle", s.cycle);
+                    JsonValue::Object(so)
+                })
+                .collect::<Vec<_>>(),
+        );
+        insert(
+            &mut obj,
+            "tables",
+            self.tables
+                .values()
+                .map(TableDef::to_json_value)
+                .collect::<Vec<_>>(),
+        );
+        insert(
+            &mut obj,
+            "views",
+            self.views
+                .values()
+                .map(|v| {
+                    let mut vo = JsonValue::object();
+                    insert(&mut vo, "name", v.name.to_string());
+                    insert(&mut vo, "columns", v.columns.clone());
+                    insert(&mut vo, "query_sql", v.query_sql.as_str());
+                    JsonValue::Object(vo)
+                })
+                .collect::<Vec<_>>(),
+        );
+        JsonValue::Object(obj)
+    }
+}
+
+/// Parses plain SQL DDL (either a single `schema.sql` string or concatenated files) into a normalized [`SchemaModel`].
+pub fn parse_schema_sql(sql: &str) -> Result<SchemaModel, MigrateError> {
+    parse_schema_sql_with_options(sql, &SqlLintOptions::default())
+}
+
+/// Parses plain SQL DDL using explicit tenant-column and default-schema options.
+pub fn parse_schema_sql_with_options(
+    sql: &str,
+    options: &SqlLintOptions,
+) -> Result<SchemaModel, MigrateError> {
+    let mut model = SchemaModel::new();
+    let default_schema = options.default_schema.to_ascii_lowercase();
+    if sql.trim().is_empty() {
+        return Ok(model);
+    }
+    let chunks = crate::statements::split(sql, |leading, body| (leading, body))
+        .map_err(|detail| MigrateError::SqlParse { detail })?;
+    for (idx, (leading, body)) in chunks.into_iter().enumerate() {
+        let tenant_hint = has_tenant_directive(leading);
+        if let Some((tbl, old_col, new_col)) = parse_rename_directive(leading, &default_schema) {
+            model
+                .rename_hints
+                .entry(tbl)
+                .or_default()
+                .push((old_col, new_col));
+        }
+        let parsed = parse_sql(body);
+        match parsed {
+            Ok(stmts) => {
+                for stmt in stmts {
+                    apply_statement(
+                        &mut model,
+                        &stmt,
+                        &default_schema,
+                        options,
+                        tenant_hint,
+                        idx + 1,
+                    )?;
+                }
+            }
+            Err(err) => {
+                if !try_supplemental_ddl(&mut model, body, &default_schema, options, tenant_hint) {
+                    return Err(MigrateError::SqlParse {
+                        detail: match err.diagnostics().and_then(|d| d.position) {
+                            Some(position) => format!("{err} at character {position}"),
+                            None => err.to_string(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+    Ok(model)
+}
+
+/// Parses all regular `.sql` files in `dir` (sorted lexicographically) into one normalized [`SchemaModel`].
+pub fn parse_schema_dir(dir: &Path) -> Result<SchemaModel, MigrateError> {
+    if dir.is_file() {
+        let content = fs::read_to_string(dir).map_err(|e| MigrateError::SqlParse {
+            detail: format!("cannot read schema file: {e}"),
+        })?;
+        return parse_schema_sql(&content);
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| MigrateError::SqlParse {
+            detail: format!("cannot read schema directory: {e}"),
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| MigrateError::SqlParse {
+            detail: format!("cannot enumerate schema directory: {e}"),
+        })?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    let mut combined = String::new();
+    for entry in entries {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).map_err(|e| MigrateError::SqlParse {
+            detail: format!("cannot read schema file: {e}"),
+        })?;
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&content);
+    }
+    parse_schema_sql(&combined)
+}
+
+fn has_tenant_directive(leading: &str) -> bool {
+    leading.lines().any(|line| {
+        line.trim_ascii().strip_prefix("--").is_some_and(|rest| {
+            matches!(
+                rest.trim(),
+                "sylphx-migrate:tenant-scoped" | "data-migrate:tenant-scoped"
+            )
+        })
+    })
+}
+
+fn parse_rename_directive(
+    leading: &str,
+    default_schema: &str,
+) -> Option<(QualifiedName, String, String)> {
+    for line in leading.lines() {
+        let Some(rest) = line
+            .trim_ascii()
+            .strip_prefix("--")
+            .map(str::trim_ascii_start)
+            .and_then(|s| {
+                s.strip_prefix("sylphx-migrate:rename")
+                    .or_else(|| s.strip_prefix("data-migrate:rename"))
+            })
+        else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if let [table, old_col, arrow, new_col] = parts.as_slice()
+            && *arrow == "->"
+        {
+            let tbl = match table.split_once('.') {
+                Some((s, t)) => QualifiedName::new(s.to_ascii_lowercase(), t.to_ascii_lowercase()),
+                None => QualifiedName::new(default_schema, table.to_ascii_lowercase()),
+            };
+            return Some((
+                tbl,
+                old_col.to_ascii_lowercase(),
+                new_col.to_ascii_lowercase(),
+            ));
+        }
+    }
+    None
+}
+
+fn apply_statement(
+    model: &mut SchemaModel,
+    stmt: &Statement,
+    default_schema: &str,
+    options: &SqlLintOptions,
+    tenant_hint: bool,
+    stmt_index: usize,
+) -> Result<(), MigrateError> {
+    match stmt {
+        Statement::Ddl(ddl) => {
+            apply_ddl(model, ddl, default_schema, options, tenant_hint, stmt_index)
+        }
+        Statement::Setting(_) => Ok(()),
+        _ => Err(MigrateError::UnclassifiedSql {
+            statement: stmt_index,
+        }),
+    }
+}
+
+fn apply_ddl(
+    model: &mut SchemaModel,
+    ddl: &Ddl,
+    default_schema: &str,
+    options: &SqlLintOptions,
+    tenant_hint: bool,
+    stmt_index: usize,
+) -> Result<(), MigrateError> {
+    match ddl {
+        Ddl::Schema(schema) => {
+            if let Some(name) = &schema.name
+                && name != "public"
+            {
+                model.schemas.insert(name.clone());
+            }
+            let ns = schema.name.as_deref().unwrap_or(default_schema);
+            for el in &schema.elements {
+                apply_ddl(model, &el.ddl, ns, options, false, stmt_index)?;
+            }
+            Ok(())
+        }
+        Ddl::CreateEnum(name, labels) => {
+            let qname = QualifiedName::from_parts(name, default_schema);
+            ensure_schema(model, &qname.schema);
+            model.enums.insert(
+                qname.clone(),
+                EnumDef {
+                    name: qname,
+                    labels: labels.clone(),
+                },
+            );
+            Ok(())
+        }
+        Ddl::AddEnumValue(name, _, label, after) => {
+            let qname = QualifiedName::from_parts(name, default_schema);
+            if let Some(en) = model.enums.get_mut(&qname)
+                && !en.labels.contains(label)
+            {
+                if let Some((true, target)) = after
+                    && let Some(pos) = en.labels.iter().position(|l| l == target)
+                {
+                    en.labels.insert(pos + 1, label.clone());
+                } else {
+                    en.labels.push(label.clone());
+                }
+            }
+            Ok(())
+        }
+        Ddl::CreateSequence(seq) => {
+            let qname = QualifiedName::from_parts(&seq.name, default_schema);
+            ensure_schema(model, &qname.schema);
+            model
+                .sequences
+                .insert(qname.clone(), normalize_sequence(qname, seq));
+            Ok(())
+        }
+        Ddl::Table(table) => {
+            let def = normalize_table(table, default_schema, options, tenant_hint);
+            ensure_schema(model, &def.name.schema);
+            model.tables.insert(def.name.clone(), def);
+            Ok(())
+        }
+        Ddl::AlterTable(alter) => {
+            let qname = QualifiedName::from_parts(&alter.name, default_schema);
+            let Some(table) = model.tables.get_mut(&qname) else {
+                return Ok(());
+            };
+            for action in &alter.actions {
+                apply_alter_action(table, action, default_schema, options);
+            }
+            Ok(())
+        }
+        Ddl::Index(idx) => {
+            let qname = QualifiedName::from_parts(&idx.table, default_schema);
+            if let Some(table) = model.tables.get_mut(&qname) {
+                let def = normalize_index(idx, table);
+                table.indexes.insert(def.name.clone(), def);
+            }
+            Ok(())
+        }
+        Ddl::Policy(pol) => {
+            let qname = QualifiedName::from_parts(&pol.table, default_schema);
+            if let Some(table) = model.tables.get_mut(&qname) {
+                let def = normalize_policy(pol);
+                table.policies.insert(def.name.clone(), def);
+            }
+            Ok(())
+        }
+        Ddl::View(_, name, aliases, _, query, _) => {
+            let qname = QualifiedName::from_parts(name, default_schema);
+            ensure_schema(model, &qname.schema);
+            let def = normalize_view(qname.clone(), aliases, query);
+            model.views.insert(qname, def);
+            Ok(())
+        }
+        Ddl::Drop(drop) => {
+            match drop.kind {
+                ObjectKind::Table => {
+                    for obj in &drop.objects {
+                        model
+                            .tables
+                            .remove(&QualifiedName::from_parts(&obj.name, default_schema));
+                    }
+                }
+                ObjectKind::Index => {
+                    for obj in &drop.objects {
+                        let qn = QualifiedName::from_parts(&obj.name, default_schema);
+                        for tbl in model.tables.values_mut() {
+                            if tbl.name.schema == qn.schema {
+                                tbl.indexes.remove(&qn.name);
+                            }
+                        }
+                    }
+                }
+                ObjectKind::View => {
+                    for obj in &drop.objects {
+                        model
+                            .views
+                            .remove(&QualifiedName::from_parts(&obj.name, default_schema));
+                    }
+                }
+                ObjectKind::Sequence => {
+                    for obj in &drop.objects {
+                        model
+                            .sequences
+                            .remove(&QualifiedName::from_parts(&obj.name, default_schema));
+                    }
+                }
+                ObjectKind::Type => {
+                    for obj in &drop.objects {
+                        model
+                            .enums
+                            .remove(&QualifiedName::from_parts(&obj.name, default_schema));
+                    }
+                }
+                ObjectKind::Schema => {
+                    for obj in &drop.objects {
+                        if let [s] = obj.name.as_slice() {
+                            model.schemas.remove(s);
+                        }
+                    }
+                }
+                ObjectKind::Policy => {
+                    if let Some(on) = &drop.on {
+                        let tbl_name = QualifiedName::from_parts(on, default_schema);
+                        if let Some(tbl) = model.tables.get_mut(&tbl_name) {
+                            for obj in &drop.objects {
+                                if let Some(last) = obj.name.last() {
+                                    tbl.policies.remove(last);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        Ddl::Comment(_) | Ddl::Grant(_) | Ddl::Function(_) | Ddl::Trigger(_) => Ok(()),
+        _ => Err(MigrateError::UnclassifiedSql {
+            statement: stmt_index,
+        }),
+    }
+}
+
+fn ensure_schema(model: &mut SchemaModel, schema: &str) {
+    if schema != "public" && !schema.is_empty() {
+        model.schemas.insert(schema.to_owned());
+    }
+}
+
+fn normalize_sequence(name: QualifiedName, seq: &CreateSequence) -> SequenceDef {
+    let mut def = SequenceDef {
+        name,
+        data_type: None,
+        increment: None,
+        min_value: None,
+        max_value: None,
+        start: None,
+        cache: None,
+        cycle: false,
+    };
+    for opt in &seq.options {
+        match opt {
+            SequenceOption::As(SequenceType::SmallInt) => def.data_type = Some("smallint".into()),
+            SequenceOption::As(SequenceType::Integer) => def.data_type = Some("integer".into()),
+            SequenceOption::As(SequenceType::BigInt) => def.data_type = Some("bigint".into()),
+            SequenceOption::As(SequenceType::Other(_)) => {}
+            SequenceOption::Increment(v) => def.increment = Some(*v),
+            SequenceOption::MinValue(v) => def.min_value = *v,
+            SequenceOption::MaxValue(v) => def.max_value = *v,
+            SequenceOption::Start(v) => def.start = Some(*v),
+            SequenceOption::Cache(v) => def.cache = Some(*v),
+            SequenceOption::Cycle(c) => def.cycle = *c,
+            SequenceOption::OwnedBy(_)
+            | SequenceOption::SequenceName(_)
+            | SequenceOption::Restart(_) => {}
+        }
+    }
+    def
+}
+
+fn normalize_table(
+    table: &CreateTable,
+    default_schema: &str,
+    options: &SqlLintOptions,
+    tenant_hint: bool,
+) -> TableDef {
+    let qname = QualifiedName::from_parts(&table.name, default_schema);
+    let mut columns = Vec::new();
+    let mut constraints = BTreeMap::new();
+    let mut tenant_scoped = tenant_hint;
+    for el in &table.elements {
+        match el {
+            TableElement::Column(col) => {
+                if is_tenant_col(&col.name, options) {
+                    tenant_scoped = true;
+                }
+                let col_def = extract_column(col, &qname.name, default_schema, &mut constraints);
+                columns.push(col_def);
+            }
+            TableElement::Constraint(c) => {
+                if let Some(cdef) = extract_table_constraint(c, &qname.name, default_schema) {
+                    constraints.insert(cdef.name.clone(), cdef);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Table-level PRIMARY KEY implies NOT NULL on every PK column, matching inline PK normalization.
+    let pk_cols: BTreeSet<String> = constraints
+        .values()
+        .filter_map(|c| match &c.kind {
+            ConstraintKindDef::PrimaryKey { columns } => Some(columns.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for col in &mut columns {
+        if pk_cols.contains(&col.name) {
+            col.nullable = false;
+        }
+    }
+    TableDef {
+        name: qname,
+        columns,
+        constraints,
+        indexes: BTreeMap::new(),
+        rls_enabled: false,
+        rls_forced: false,
+        tenant_scoped,
+        policies: BTreeMap::new(),
+    }
+}
+
+fn is_tenant_col(name: &str, options: &SqlLintOptions) -> bool {
+    ["org_id", "organization_id", "tenant_id", "project_id"]
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(name))
+        || options
+            .tenant_key_columns
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(name))
+}
+
+fn extract_column(
+    col: &Column,
+    table_name: &str,
+    default_schema: &str,
+    constraints: &mut BTreeMap<String, ConstraintDef>,
+) -> ColumnDef {
+    let mut nullable = true;
+    let mut default_sql = None;
+    let mut identity = None;
+    let mut generated_sql = None;
+    let ty = ColumnType::from_ast(&col.ty);
+    if matches!(
+        ty.canonical.as_str(),
+        "serial" | "bigserial" | "smallserial"
+    ) {
+        nullable = false;
+    }
+    for c in &col.constraints {
+        match &c.kind {
+            ConstraintKind::Null(req) => nullable = !req,
+            ConstraintKind::NullNoInherit | ConstraintKind::TableNotNull(..) => nullable = false,
+            ConstraintKind::Default(expr) => default_sql = Some(deparse_expression(expr)),
+            ConstraintKind::Identity(id) => {
+                nullable = false;
+                identity = Some(match id.generation {
+                    IdentityGeneration::Always => "GENERATED ALWAYS AS IDENTITY".to_owned(),
+                    IdentityGeneration::ByDefault => "GENERATED BY DEFAULT AS IDENTITY".to_owned(),
+                });
+            }
+            ConstraintKind::GeneratedStored(expr) | ConstraintKind::GeneratedVirtual(expr) => {
+                generated_sql = Some(deparse_expression(expr));
+            }
+            ConstraintKind::Primary(_) => {
+                nullable = false;
+                let cname = c
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{table_name}_pkey"));
+                constraints.insert(
+                    cname.clone(),
+                    ConstraintDef {
+                        name: cname,
+                        kind: ConstraintKindDef::PrimaryKey {
+                            columns: vec![col.name.clone()],
+                        },
+                    },
+                );
+            }
+            ConstraintKind::Unique(_) => {
+                let cname = c
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{table_name}_{}_key", col.name));
+                constraints.insert(
+                    cname.clone(),
+                    ConstraintDef {
+                        name: cname,
+                        kind: ConstraintKindDef::Unique {
+                            columns: vec![col.name.clone()],
+                            nulls_not_distinct: c.nulls_not_distinct,
+                        },
+                    },
+                );
+            }
+            ConstraintKind::Check(expr, _) => {
+                let cname = c
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{table_name}_{}_check", col.name));
+                constraints.insert(
+                    cname.clone(),
+                    ConstraintDef {
+                        name: cname,
+                        kind: ConstraintKindDef::Check {
+                            expr_sql: deparse_expression(expr),
+                        },
+                    },
+                );
+            }
+            ConstraintKind::Foreign(_, reference) => {
+                let cname = c
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{table_name}_{}_fkey", col.name));
+                let ref_cols = if reference.columns.is_empty() {
+                    vec![col.name.clone()]
+                } else {
+                    reference.columns.clone()
+                };
+                constraints.insert(
+                    cname.clone(),
+                    ConstraintDef {
+                        name: cname,
+                        kind: ConstraintKindDef::ForeignKey {
+                            columns: vec![col.name.clone()],
+                            ref_table: QualifiedName::from_parts(&reference.table, default_schema),
+                            ref_columns: ref_cols,
+                            on_delete: reference.delete.map(str::to_owned),
+                            on_update: reference.update.map(str::to_owned),
+                        },
+                    },
+                );
+            }
+            ConstraintKind::Exclude(..) => {}
+        }
+    }
+    ColumnDef {
+        name: col.name.clone(),
+        ty,
+        nullable,
+        default_sql,
+        identity,
+        generated_sql,
+    }
+}
+
+fn extract_table_constraint(
+    c: &Constraint,
+    table_name: &str,
+    default_schema: &str,
+) -> Option<ConstraintDef> {
+    let kind = match &c.kind {
+        ConstraintKind::Primary(cols) => {
+            let name = c
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("{table_name}_pkey"));
+            return Some(ConstraintDef {
+                name,
+                kind: ConstraintKindDef::PrimaryKey {
+                    columns: cols.clone(),
+                },
+            });
+        }
+        ConstraintKind::Unique(cols) => {
+            let name = c
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("{table_name}_{}_key", cols.join("_")));
+            return Some(ConstraintDef {
+                name,
+                kind: ConstraintKindDef::Unique {
+                    columns: cols.clone(),
+                    nulls_not_distinct: c.nulls_not_distinct,
+                },
+            });
+        }
+        ConstraintKind::Check(expr, _) => ConstraintKindDef::Check {
+            expr_sql: deparse_expression(expr),
+        },
+        ConstraintKind::Foreign(cols, reference) => ConstraintKindDef::ForeignKey {
+            columns: cols.clone(),
+            ref_table: QualifiedName::from_parts(&reference.table, default_schema),
+            ref_columns: if reference.columns.is_empty() {
+                cols.clone()
+            } else {
+                reference.columns.clone()
+            },
+            on_delete: reference.delete.map(str::to_owned),
+            on_update: reference.update.map(str::to_owned),
+        },
+        _ => return None,
+    };
+    let name = c.name.clone().unwrap_or_else(|| match &kind {
+        ConstraintKindDef::Check { expr_sql } => {
+            format!(
+                "{table_name}_check_{}",
+                &sha256_hex(expr_sql.as_bytes())[..8]
+            )
+        }
+        ConstraintKindDef::ForeignKey { columns, .. } => {
+            format!("{table_name}_{}_fkey", columns.join("_"))
+        }
+        _ => unreachable!(),
+    });
+    Some(ConstraintDef { name, kind })
+}
+
+fn apply_alter_action(
+    table: &mut TableDef,
+    action: &AlterAction,
+    default_schema: &str,
+    options: &SqlLintOptions,
+) {
+    match action {
+        AlterAction::AddColumn(_, col) => {
+            if is_tenant_col(&col.name, options) {
+                table.tenant_scoped = true;
+            }
+            let def = extract_column(
+                col,
+                &table.name.name,
+                default_schema,
+                &mut table.constraints,
+            );
+            if !table.columns.iter().any(|c| c.name == def.name) {
+                table.columns.push(def);
+            }
+        }
+        AlterAction::DropColumn(_, name, _) => {
+            table.columns.retain(|c| c.name != *name);
+        }
+        AlterAction::RenameColumn(old, new) => {
+            if let Some(col) = table.columns.iter_mut().find(|c| c.name == *old) {
+                col.name = new.clone();
+            }
+        }
+        AlterAction::Null(col, not_null) => {
+            if let Some(c) = table.columns.iter_mut().find(|c| c.name == *col) {
+                c.nullable = !not_null;
+            }
+        }
+        AlterAction::Default(col, expr) => {
+            if let Some(c) = table.columns.iter_mut().find(|c| c.name == *col) {
+                c.default_sql = expr.as_ref().map(deparse_expression);
+            }
+        }
+        AlterAction::Type(col_parts, ty, _, _) => {
+            if let [col_name] = col_parts.as_slice()
+                && let Some(c) = table.columns.iter_mut().find(|c| c.name == *col_name)
+            {
+                c.ty = ColumnType::from_ast(ty);
+            }
+        }
+        AlterAction::AddConstraint { constraint, .. } => {
+            if let Some(cdef) =
+                extract_table_constraint(constraint, &table.name.name, default_schema)
+            {
+                if let ConstraintKindDef::PrimaryKey { columns } = &cdef.kind {
+                    for pk_col in columns {
+                        if let Some(c) = table.columns.iter_mut().find(|c| c.name == *pk_col) {
+                            c.nullable = false;
+                        }
+                    }
+                }
+                table.constraints.insert(cdef.name.clone(), cdef);
+            }
+        }
+        AlterAction::DropConstraint(_, name, _) => {
+            table.constraints.remove(name);
+        }
+        AlterAction::RowSecurity("ENABLE") => table.rls_enabled = true,
+        AlterAction::RowSecurity("DISABLE") => table.rls_enabled = false,
+        AlterAction::RowSecurity("FORCE") => table.rls_forced = true,
+        AlterAction::RowSecurity("NO FORCE") => table.rls_forced = false,
+        _ => {}
+    }
+}
+
+fn normalize_index(idx: &CreateIndex, table: &TableDef) -> IndexDef {
+    let keys = idx
+        .keys
+        .iter()
+        .map(|k| IndexKeyDef {
+            expr_sql: deparse_expression(&k.expr),
+            descending: k.descending,
+            nulls_first: k.nulls_first,
+        })
+        .collect::<Vec<_>>();
+    let name = idx.name.clone().unwrap_or_else(|| {
+        let key_part = keys
+            .iter()
+            .map(|k| k.expr_sql.replace(['"', ' '], ""))
+            .collect::<Vec<_>>()
+            .join("_");
+        format!("{}_{key_part}_idx", table.name.name)
+    });
+    IndexDef {
+        name,
+        unique: idx.unique,
+        method: idx
+            .method
+            .as_deref()
+            .unwrap_or("btree")
+            .to_ascii_lowercase(),
+        keys,
+        include: idx.include.clone(),
+        predicate_sql: idx.filter.as_ref().map(deparse_expression),
+    }
+}
+
+fn normalize_policy(pol: &Policy) -> PolicyDef {
+    let roles = if pol.roles.is_empty() {
+        vec!["PUBLIC".to_owned()]
+    } else {
+        pol.roles
+            .iter()
+            .map(|p| match p {
+                Principal::Role(r) => r.clone(),
+                Principal::Special(s) => (*s).to_owned(),
+            })
+            .collect()
+    };
+    PolicyDef {
+        name: pol.name.clone(),
+        permissive: pol.permissive.unwrap_or(true),
+        command: pol.command.unwrap_or("ALL").to_ascii_uppercase(),
+        roles,
+        using_sql: pol.using.as_ref().map(deparse_expression),
+        check_sql: pol.check.as_ref().map(deparse_expression),
+    }
+}
+
+fn normalize_view(name: QualifiedName, aliases: &[String], query: &Query) -> ViewDef {
+    ViewDef {
+        name,
+        columns: aliases.to_vec(),
+        query_sql: deparse(&Statement::Query(Box::new(query.clone()))),
+    }
+}
+
+/// Supplemental fallback parser for valid DDL statements outside `data-sql`'s grammar.
+fn try_supplemental_ddl(
+    model: &mut SchemaModel,
+    raw_sql: &str,
+    default_schema: &str,
+    options: &SqlLintOptions,
+    tenant_hint: bool,
+) -> bool {
+    let trimmed = raw_sql.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("create extension") || lower.starts_with("comment on ") {
+        return true;
+    }
+    // Strip MySQL/SQLite trailing table options (ENGINE=..., AUTO_INCREMENT=..., WITHOUT ROWID, STRICT)
+    let stripped = strip_dialect_table_suffix(trimmed);
+    if stripped != trimmed
+        && let Ok(stmts) = parse_sql(&stripped)
+    {
+        for stmt in stmts {
+            if apply_statement(model, &stmt, default_schema, options, tenant_hint, 1).is_err() {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Supplemental `ALTER TABLE <name> ENABLE|FORCE ROW LEVEL SECURITY`
+    if lower.starts_with("alter table ") && lower.contains("row level security") {
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.len() >= 6 {
+            let tbl_raw = words[2].trim_matches('"');
+            let qname = match tbl_raw.split_once('.') {
+                Some((s, t)) => QualifiedName::new(s.to_ascii_lowercase(), t.to_ascii_lowercase()),
+                None => QualifiedName::new(default_schema, tbl_raw.to_ascii_lowercase()),
+            };
+            if let Some(tbl) = model.tables.get_mut(&qname) {
+                if lower.contains("enable row level security") {
+                    tbl.rls_enabled = true;
+                    return true;
+                }
+                if lower.contains("force row level security") {
+                    tbl.rls_forced = true;
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn strip_dialect_table_suffix(sql: &str) -> String {
+    let mut cleaned = sql.replace('`', "\"");
+    for suffix in ["STRICT", "WITHOUT ROWID"] {
+        if let Some(head) = cleaned.trim_end().strip_suffix(suffix) {
+            cleaned = head.trim_end().to_owned();
+        }
+    }
+    if let Some(idx) = cleaned.to_ascii_uppercase().rfind(") ENGINE=") {
+        cleaned.truncate(idx + 1);
+    }
+    cleaned
+        .replace(" AUTOINCREMENT", "")
+        .replace(" AUTO_INCREMENT", "")
+}
+
+/// Execution phase category for a declarative diff step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum DiffPhase {
+    /// Additive, lock-safe changes compatible with old and new application code.
+    Expand,
+    /// Non-transactional concurrent index builds.
+    ConcurrentIndex,
+    /// Breaking changes requiring Expand -> DualWrite -> Backfill -> Swap -> Contract.
+    OnlineDdl,
+    /// Destructive cleanup or constraint validation after application cutover.
+    Contract,
+}
+
+impl DiffPhase {
+    /// Canonical lowercase string label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expand => "expand",
+            Self::ConcurrentIndex => "concurrent_index",
+            Self::OnlineDdl => "online_ddl",
+            Self::Contract => "contract",
+        }
+    }
+}
+
+impl fmt::Display for DiffPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured AST representation of one semantic schema diff operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiffOp {
+    /// Create a namespace schema.
+    CreateSchema(String),
+    /// Drop a namespace schema.
+    DropSchema(String),
+    /// Create a new enum type.
+    CreateEnum(EnumDef),
+    /// Add a value to an existing enum type.
+    AddEnumValue {
+        /// Qualified enum name.
+        name: QualifiedName,
+        /// New enum label.
+        label: String,
+        /// Preceding label for positioning, if any.
+        after: Option<String>,
+    },
+    /// Drop an enum type.
+    DropEnum(QualifiedName),
+    /// Create a sequence.
+    CreateSequence(SequenceDef),
+    /// Drop a sequence.
+    DropSequence(QualifiedName),
+    /// Create a new table with columns and inline constraints.
+    CreateTable(TableDef),
+    /// Drop an existing table.
+    DropTable(QualifiedName),
+    /// Add a new column to an existing table.
+    AddColumn {
+        /// Target table.
+        table: QualifiedName,
+        /// Column definition.
+        column: ColumnDef,
+    },
+    /// Drop a column from an existing table.
+    DropColumn {
+        /// Target table.
+        table: QualifiedName,
+        /// Column name.
+        column: String,
+    },
+    /// Alter column nullability (`SET NOT NULL` or `DROP NOT NULL`).
+    AlterColumnNullability {
+        /// Target table.
+        table: QualifiedName,
+        /// Column name.
+        column: String,
+        /// `true` for `SET NOT NULL`, `false` for `DROP NOT NULL`.
+        not_null: bool,
+    },
+    /// Alter column `DEFAULT` expression.
+    AlterColumnDefault {
+        /// Target table.
+        table: QualifiedName,
+        /// Column name.
+        column: String,
+        /// Replacement default SQL, or `None` to drop default.
+        default_sql: Option<String>,
+    },
+    /// Alter a column's type.
+    AlterColumnType {
+        /// Target table.
+        table: QualifiedName,
+        /// Column name.
+        column: String,
+        /// Previous type.
+        from_type: ColumnType,
+        /// Desired type.
+        to_type: ColumnType,
+    },
+    /// Rename an existing column.
+    RenameColumn {
+        /// Target table.
+        table: QualifiedName,
+        /// Existing column name.
+        old_name: String,
+        /// New column name.
+        new_name: String,
+    },
+    /// Add a table constraint (`not_valid: true` for staged expand on PostgreSQL).
+    AddConstraint {
+        /// Target table.
+        table: QualifiedName,
+        /// Constraint definition.
+        constraint: ConstraintDef,
+        /// Whether `NOT VALID` is emitted to avoid table scans.
+        not_valid: bool,
+    },
+    /// Validate a previously added `NOT VALID` constraint.
+    ValidateConstraint {
+        /// Target table.
+        table: QualifiedName,
+        /// Constraint name.
+        constraint_name: String,
+    },
+    /// Drop a constraint.
+    DropConstraint {
+        /// Target table.
+        table: QualifiedName,
+        /// Constraint name.
+        constraint_name: String,
+    },
+    /// Create an index.
+    CreateIndex {
+        /// Indexed table.
+        table: QualifiedName,
+        /// Index definition.
+        index: IndexDef,
+        /// Whether `CONCURRENTLY` is used.
+        concurrent: bool,
+    },
+    /// Drop an index.
+    DropIndex {
+        /// Indexed table.
+        table: QualifiedName,
+        /// Qualified index name.
+        index_name: QualifiedName,
+        /// Whether `CONCURRENTLY` is used.
+        concurrent: bool,
+    },
+    /// `ENABLE ROW LEVEL SECURITY`.
+    EnableRls(QualifiedName),
+    /// `FORCE ROW LEVEL SECURITY`.
+    ForceRls(QualifiedName),
+    /// `DISABLE ROW LEVEL SECURITY`.
+    DisableRls(QualifiedName),
+    /// `NO FORCE ROW LEVEL SECURITY`.
+    NoForceRls(QualifiedName),
+    /// Create a row-level security policy.
+    CreatePolicy {
+        /// Target table.
+        table: QualifiedName,
+        /// Policy definition.
+        policy: PolicyDef,
+    },
+    /// Drop a row-level security policy.
+    DropPolicy {
+        /// Target table.
+        table: QualifiedName,
+        /// Policy name.
+        policy_name: String,
+    },
+    /// Create a view.
+    CreateView(ViewDef),
+    /// Drop a view.
+    DropView(QualifiedName),
+}
+
+impl DiffOp {
+    /// Returns a stable kind tag string for JSON/MCP inspection.
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::CreateSchema(_) => "create_schema",
+            Self::DropSchema(_) => "drop_schema",
+            Self::CreateEnum(_) => "create_enum",
+            Self::AddEnumValue { .. } => "add_enum_value",
+            Self::DropEnum(_) => "drop_enum",
+            Self::CreateSequence(_) => "create_sequence",
+            Self::DropSequence(_) => "drop_sequence",
+            Self::CreateTable(_) => "create_table",
+            Self::DropTable(_) => "drop_table",
+            Self::AddColumn { .. } => "add_column",
+            Self::DropColumn { .. } => "drop_column",
+            Self::AlterColumnNullability { .. } => "alter_column_nullability",
+            Self::AlterColumnDefault { .. } => "alter_column_default",
+            Self::AlterColumnType { .. } => "alter_column_type",
+            Self::RenameColumn { .. } => "rename_column",
+            Self::AddConstraint { .. } => "add_constraint",
+            Self::ValidateConstraint { .. } => "validate_constraint",
+            Self::DropConstraint { .. } => "drop_constraint",
+            Self::CreateIndex { .. } => "create_index",
+            Self::DropIndex { .. } => "drop_index",
+            Self::EnableRls(_) => "enable_rls",
+            Self::ForceRls(_) => "force_rls",
+            Self::DisableRls(_) => "disable_rls",
+            Self::NoForceRls(_) => "no_force_rls",
+            Self::CreatePolicy { .. } => "create_policy",
+            Self::DropPolicy { .. } => "drop_policy",
+            Self::CreateView(_) => "create_view",
+            Self::DropView(_) => "drop_view",
+        }
+    }
+
+    /// Classifies the diff phase of this operation.
+    #[must_use]
+    pub const fn phase(&self) -> DiffPhase {
+        match self {
+            Self::CreateIndex { .. } => DiffPhase::ConcurrentIndex,
+            Self::AlterColumnType { .. }
+            | Self::RenameColumn { .. }
+            | Self::AlterColumnNullability { not_null: true, .. } => DiffPhase::OnlineDdl,
+            Self::AddColumn { column, .. } if !column.nullable && column.default_sql.is_none() => {
+                DiffPhase::OnlineDdl
+            }
+            Self::ValidateConstraint { .. }
+            | Self::DropColumn { .. }
+            | Self::DropTable(_)
+            | Self::DropConstraint { .. }
+            | Self::DropIndex { .. }
+            | Self::DisableRls(_)
+            | Self::NoForceRls(_)
+            | Self::DropPolicy { .. }
+            | Self::DropView(_)
+            | Self::DropSequence(_)
+            | Self::DropEnum(_)
+            | Self::DropSchema(_) => DiffPhase::Contract,
+            Self::CreateSchema(_)
+            | Self::CreateEnum(_)
+            | Self::AddEnumValue { .. }
+            | Self::CreateSequence(_)
+            | Self::CreateTable(_)
+            | Self::AddColumn { .. }
+            | Self::AlterColumnNullability {
+                not_null: false, ..
+            }
+            | Self::AlterColumnDefault { .. }
+            | Self::AddConstraint { .. }
+            | Self::EnableRls(_)
+            | Self::ForceRls(_)
+            | Self::CreatePolicy { .. }
+            | Self::CreateView(_) => DiffPhase::Expand,
+        }
+    }
+}
+
+/// One ordered diff operation paired with its phase, lock classification, and plain SQL statements.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedDiffOp {
+    /// Structured diff operation AST.
+    pub op: DiffOp,
+    /// Execution phase classification.
+    pub phase: DiffPhase,
+    /// Dialect-aware lock/safety classification.
+    pub lock: LockClassification,
+    /// Ordered plain SQL statements rendered for the target dialect.
+    pub statements: Vec<RenderedStatement>,
+}
+
+impl PlannedDiffOp {
+    /// Serializes this planned operation into canonical JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(&mut obj, "kind", self.op.kind_name());
+        insert(&mut obj, "phase", self.phase.as_str());
+        insert(&mut obj, "lock", self.lock.to_json_value());
+        insert(
+            &mut obj,
+            "statements",
+            self.statements
+                .iter()
+                .map(RenderedStatement::to_json_value)
+                .collect::<Vec<_>>(),
+        );
+        JsonValue::Object(obj)
+    }
+}
+
+/// Complete ordered, lock-safe semantic diff plan between two [`SchemaModel`] snapshots.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaDiffPlan {
+    /// Target database dialect.
+    pub dialect: DialectKind,
+    /// Digest of the `current` schema model.
+    pub current_digest: ContentHash,
+    /// Digest of the `desired` schema model.
+    pub desired_digest: ContentHash,
+    /// Ordered operations to converge `current` -> `desired`.
+    pub ops: Vec<PlannedDiffOp>,
+    /// Advisory dialect portability or compatibility warnings.
+    pub warnings: Vec<String>,
+    /// Safety policy violations detected on the desired schema (e.g. missing tenant RLS).
+    pub safety_violations: Vec<SafetyViolation>,
+}
+
+impl SchemaDiffPlan {
+    /// Returns `true` if any safety policy violation (such as missing tenant RLS) was detected.
+    #[must_use]
+    pub fn has_safety_violations(&self) -> bool {
+        !self.safety_violations.is_empty()
+    }
+
+    /// Returns `true` if any operation requires the Online DDL state machine.
+    #[must_use]
+    pub fn requires_online_ddl(&self) -> bool {
+        self.ops.iter().any(|op| op.lock.requires_online_ddl)
+    }
+
+    /// Renders the complete plain-SQL migration script with phase & lock annotations.
+    #[must_use]
+    pub fn to_sql_script(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "-- data-migrate declarative diff (dialect={}, ops={})",
+            self.dialect,
+            self.ops.len()
+        ));
+        for warning in &self.warnings {
+            lines.push(format!("-- WARNING: {warning}"));
+        }
+        for violation in &self.safety_violations {
+            lines.push(format!("-- SAFETY VIOLATION: {violation}"));
+        }
+        for planned in &self.ops {
+            if planned.statements.is_empty() {
+                continue;
+            }
+            lines.push(format!(
+                "-- [phase={}] [lock_risk={}] {}",
+                planned.phase, planned.lock.risk, planned.lock.reason
+            ));
+            for stmt in &planned.statements {
+                if let Some(code) = stmt.requires_approval {
+                    lines.push(format!(
+                        "-- requires approval: -- data-migrate:approve {code} <ticket>: <reason>"
+                    ));
+                }
+                if stmt.sql.starts_with("--") {
+                    lines.push(stmt.sql.clone());
+                } else {
+                    lines.push(format!("{};", stmt.sql));
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Serializes the diff plan as deterministic JSON.
+    #[must_use]
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut obj = JsonValue::object();
+        insert(&mut obj, "dialect", self.dialect.as_str());
+        insert(&mut obj, "current_digest", self.current_digest.to_hex());
+        insert(&mut obj, "desired_digest", self.desired_digest.to_hex());
+        insert(&mut obj, "requires_online_ddl", self.requires_online_ddl());
+        insert(
+            &mut obj,
+            "ops",
+            self.ops
+                .iter()
+                .map(PlannedDiffOp::to_json_value)
+                .collect::<Vec<_>>(),
+        );
+        insert(&mut obj, "warnings", self.warnings.clone());
+        insert(
+            &mut obj,
+            "safety_violations",
+            self.safety_violations
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        );
+        JsonValue::Object(obj)
+    }
+}
+
+/// Computes an ordered, lock-safe plain-SQL semantic diff from `current` to `desired`.
+pub fn diff_schema(
+    current: &SchemaModel,
+    desired: &SchemaModel,
+    dialect: DialectKind,
+) -> Result<SchemaDiffPlan, MigrateError> {
+    let adapter = dialect_for(dialect);
+    let mut raw_ops: Vec<DiffOp> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut safety_violations = Vec::new();
+
+    // 1. Schemas to create
+    for schema in &desired.schemas {
+        if !current.schemas.contains(schema) {
+            if !adapter.supports_schemas() {
+                warnings.push(format!(
+                    "dialect {} maps schema {schema:?} to database/prefix namespace",
+                    adapter.name()
+                ));
+            }
+            raw_ops.push(DiffOp::CreateSchema(schema.clone()));
+        }
+    }
+
+    // 2. Enums to create / extend
+    for (name, des_enum) in &desired.enums {
+        match current.enums.get(name) {
+            None => {
+                if dialect != DialectKind::Postgres {
+                    warnings.push(format!(
+                        "dialect {} does not support standalone CREATE TYPE ... AS ENUM for {name}",
+                        adapter.name()
+                    ));
+                }
+                raw_ops.push(DiffOp::CreateEnum(des_enum.clone()));
+            }
+            Some(cur_enum) => {
+                let mut prev: Option<String> = cur_enum.labels.last().cloned();
+                for label in &des_enum.labels {
+                    if !cur_enum.labels.contains(label) {
+                        raw_ops.push(DiffOp::AddEnumValue {
+                            name: name.clone(),
+                            label: label.clone(),
+                            after: prev.clone(),
+                        });
+                        prev = Some(label.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Sequences to create
+    for (name, des_seq) in &desired.sequences {
+        if !current.sequences.contains_key(name) {
+            if dialect != DialectKind::Postgres {
+                warnings.push(format!(
+                    "dialect {} does not support standalone sequences ({name})",
+                    adapter.name()
+                ));
+            }
+            raw_ops.push(DiffOp::CreateSequence(des_seq.clone()));
+        }
+    }
+
+    // 4. Tables to create (with RLS & policies & indexes in safe order)
+    let mut deferred_indexes: Vec<DiffOp> = Vec::new();
+    let mut deferred_validations: Vec<DiffOp> = Vec::new();
+    let mut deferred_contracts: Vec<DiffOp> = Vec::new();
+
+    for (tname, des_table) in &desired.tables {
+        if des_table.tenant_scoped && !(des_table.rls_enabled && des_table.rls_forced) {
+            if adapter.supports_rls() {
+                safety_violations.push(SafetyViolation::TenantTableMissingRls {
+                    table: tname.to_string(),
+                });
+            } else {
+                warnings.push(format!(
+                    "tenant-scoped table {tname} uses RLS on PostgreSQL; enforce tenant isolation in application layer on {}",
+                    adapter.name()
+                ));
+            }
+        }
+        if !adapter.supports_rls() && (des_table.rls_enabled || !des_table.policies.is_empty()) {
+            warnings.push(format!(
+                "dialect {} does not enforce PostgreSQL RLS policies on {tname}",
+                adapter.name()
+            ));
+        }
+        let Some(cur_table) = current.tables.get(tname) else {
+            raw_ops.push(DiffOp::CreateTable(des_table.clone()));
+            if des_table.rls_enabled {
+                raw_ops.push(DiffOp::EnableRls(tname.clone()));
+            }
+            if des_table.rls_forced {
+                raw_ops.push(DiffOp::ForceRls(tname.clone()));
+            }
+            for policy in des_table.policies.values() {
+                raw_ops.push(DiffOp::CreatePolicy {
+                    table: tname.clone(),
+                    policy: policy.clone(),
+                });
+            }
+            for index in des_table.indexes.values() {
+                deferred_indexes.push(DiffOp::CreateIndex {
+                    table: tname.clone(),
+                    index: index.clone(),
+                    concurrent: adapter.supports_concurrent_index(),
+                });
+            }
+            continue;
+        };
+
+        // Existing table diffs
+        let rename_map: BTreeMap<&str, &str> = desired
+            .rename_hints
+            .get(tname)
+            .map(|hints| {
+                hints
+                    .iter()
+                    .map(|(o, n)| (o.as_str(), n.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let renamed_targets: BTreeSet<&str> = rename_map.values().copied().collect();
+
+        for (old_name, new_name) in &rename_map {
+            if cur_table.column(old_name).is_some()
+                && des_table.column(new_name).is_some()
+                && cur_table.column(new_name).is_none()
+            {
+                raw_ops.push(DiffOp::RenameColumn {
+                    table: tname.clone(),
+                    old_name: (*old_name).to_owned(),
+                    new_name: (*new_name).to_owned(),
+                });
+            }
+        }
+
+        // Columns in desired not in current (or renamed)
+        for des_col in &des_table.columns {
+            if renamed_targets.contains(des_col.name.as_str()) {
+                continue;
+            }
+            match cur_table.column(&des_col.name) {
+                None => {
+                    raw_ops.push(DiffOp::AddColumn {
+                        table: tname.clone(),
+                        column: des_col.clone(),
+                    });
+                }
+                Some(cur_col) => {
+                    if cur_col.ty != des_col.ty {
+                        raw_ops.push(DiffOp::AlterColumnType {
+                            table: tname.clone(),
+                            column: des_col.name.clone(),
+                            from_type: cur_col.ty.clone(),
+                            to_type: des_col.ty.clone(),
+                        });
+                    }
+                    if cur_col.default_sql != des_col.default_sql {
+                        raw_ops.push(DiffOp::AlterColumnDefault {
+                            table: tname.clone(),
+                            column: des_col.name.clone(),
+                            default_sql: des_col.default_sql.clone(),
+                        });
+                    }
+                    if cur_col.nullable != des_col.nullable {
+                        raw_ops.push(DiffOp::AlterColumnNullability {
+                            table: tname.clone(),
+                            column: des_col.name.clone(),
+                            not_null: !des_col.nullable,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Constraints added or modified
+        for (cname, des_c) in &des_table.constraints {
+            match cur_table.constraints.get(cname) {
+                None => {
+                    let stage_not_valid = adapter.supports_not_valid_constraints()
+                        && matches!(
+                            des_c.kind,
+                            ConstraintKindDef::Check { .. } | ConstraintKindDef::ForeignKey { .. }
+                        );
+                    raw_ops.push(DiffOp::AddConstraint {
+                        table: tname.clone(),
+                        constraint: des_c.clone(),
+                        not_valid: stage_not_valid,
+                    });
+                    if stage_not_valid {
+                        deferred_validations.push(DiffOp::ValidateConstraint {
+                            table: tname.clone(),
+                            constraint_name: cname.clone(),
+                        });
+                    }
+                }
+                Some(cur_c) if cur_c != des_c => {
+                    deferred_contracts.push(DiffOp::DropConstraint {
+                        table: tname.clone(),
+                        constraint_name: cname.clone(),
+                    });
+                    let stage_not_valid = adapter.supports_not_valid_constraints()
+                        && matches!(
+                            des_c.kind,
+                            ConstraintKindDef::Check { .. } | ConstraintKindDef::ForeignKey { .. }
+                        );
+                    raw_ops.push(DiffOp::AddConstraint {
+                        table: tname.clone(),
+                        constraint: des_c.clone(),
+                        not_valid: stage_not_valid,
+                    });
+                    if stage_not_valid {
+                        deferred_validations.push(DiffOp::ValidateConstraint {
+                            table: tname.clone(),
+                            constraint_name: cname.clone(),
+                        });
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
+        // RLS & policy additions
+        if !cur_table.rls_enabled && des_table.rls_enabled {
+            raw_ops.push(DiffOp::EnableRls(tname.clone()));
+        }
+        if !cur_table.rls_forced && des_table.rls_forced {
+            raw_ops.push(DiffOp::ForceRls(tname.clone()));
+        }
+        for (pname, des_p) in &des_table.policies {
+            match cur_table.policies.get(pname) {
+                None => raw_ops.push(DiffOp::CreatePolicy {
+                    table: tname.clone(),
+                    policy: des_p.clone(),
+                }),
+                Some(cur_p) if cur_p != des_p => {
+                    deferred_contracts.push(DiffOp::DropPolicy {
+                        table: tname.clone(),
+                        policy_name: pname.clone(),
+                    });
+                    raw_ops.push(DiffOp::CreatePolicy {
+                        table: tname.clone(),
+                        policy: des_p.clone(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Index diffs
+        for (iname, des_idx) in &des_table.indexes {
+            match cur_table.indexes.get(iname) {
+                None => deferred_indexes.push(DiffOp::CreateIndex {
+                    table: tname.clone(),
+                    index: des_idx.clone(),
+                    concurrent: adapter.supports_concurrent_index(),
+                }),
+                Some(cur_idx) if cur_idx != des_idx => {
+                    deferred_contracts.push(DiffOp::DropIndex {
+                        table: tname.clone(),
+                        index_name: QualifiedName::new(tname.schema.clone(), iname.clone()),
+                        concurrent: adapter.supports_concurrent_index(),
+                    });
+                    deferred_indexes.push(DiffOp::CreateIndex {
+                        table: tname.clone(),
+                        index: des_idx.clone(),
+                        concurrent: adapter.supports_concurrent_index(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Contract drops on this table
+        if cur_table.rls_forced && !des_table.rls_forced {
+            deferred_contracts.push(DiffOp::NoForceRls(tname.clone()));
+        }
+        if cur_table.rls_enabled && !des_table.rls_enabled {
+            deferred_contracts.push(DiffOp::DisableRls(tname.clone()));
+        }
+        for pname in cur_table.policies.keys() {
+            if !des_table.policies.contains_key(pname) {
+                deferred_contracts.push(DiffOp::DropPolicy {
+                    table: tname.clone(),
+                    policy_name: pname.clone(),
+                });
+            }
+        }
+        for iname in cur_table.indexes.keys() {
+            if !des_table.indexes.contains_key(iname) {
+                deferred_contracts.push(DiffOp::DropIndex {
+                    table: tname.clone(),
+                    index_name: QualifiedName::new(tname.schema.clone(), iname.clone()),
+                    concurrent: adapter.supports_concurrent_index(),
+                });
+            }
+        }
+        for cname in cur_table.constraints.keys() {
+            if !des_table.constraints.contains_key(cname) {
+                deferred_contracts.push(DiffOp::DropConstraint {
+                    table: tname.clone(),
+                    constraint_name: cname.clone(),
+                });
+            }
+        }
+        for cur_col in &cur_table.columns {
+            if !rename_map.contains_key(cur_col.name.as_str())
+                && des_table.column(&cur_col.name).is_none()
+            {
+                deferred_contracts.push(DiffOp::DropColumn {
+                    table: tname.clone(),
+                    column: cur_col.name.clone(),
+                });
+            }
+        }
+    }
+
+    // 5. Views to create/replace
+    for (vname, des_view) in &desired.views {
+        match current.views.get(vname) {
+            None => raw_ops.push(DiffOp::CreateView(des_view.clone())),
+            Some(cur_view) if cur_view != des_view => {
+                deferred_contracts.push(DiffOp::DropView(vname.clone()));
+                raw_ops.push(DiffOp::CreateView(des_view.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 6. Contract drops for removed objects
+    for vname in current.views.keys() {
+        if !desired.views.contains_key(vname) {
+            deferred_contracts.push(DiffOp::DropView(vname.clone()));
+        }
+    }
+    for tname in current.tables.keys() {
+        if !desired.tables.contains_key(tname) {
+            deferred_contracts.push(DiffOp::DropTable(tname.clone()));
+        }
+    }
+    for sname in current.sequences.keys() {
+        if !desired.sequences.contains_key(sname) {
+            deferred_contracts.push(DiffOp::DropSequence(sname.clone()));
+        }
+    }
+    for ename in current.enums.keys() {
+        if !desired.enums.contains_key(ename) {
+            deferred_contracts.push(DiffOp::DropEnum(ename.clone()));
+        }
+    }
+    for schema in &current.schemas {
+        if !desired.schemas.contains(schema) {
+            deferred_contracts.push(DiffOp::DropSchema(schema.clone()));
+        }
+    }
+
+    // Assemble dependency-safe ordered plan:
+    // Expand -> ConcurrentIndex -> ValidateConstraint -> Contract drops.
+    raw_ops.extend(deferred_indexes);
+    raw_ops.extend(deferred_validations);
+    raw_ops.extend(deferred_contracts);
+
+    let ops = raw_ops
+        .into_iter()
+        .map(|op| {
+            let phase = op.phase();
+            let lock = adapter.classify_op(&op);
+            let statements = adapter.render_diff_op(&op);
+            PlannedDiffOp {
+                op,
+                phase,
+                lock,
+                statements,
+            }
+        })
+        .collect();
+
+    Ok(SchemaDiffPlan {
+        dialect,
+        current_digest: current.digest_sha256(),
+        desired_digest: desired.digest_sha256(),
+        ops,
+        warnings,
+        safety_violations,
+    })
+}
