@@ -7,7 +7,8 @@ use crate::{
     RuntimeRoles,
     admission::StatementApproval,
     filename::VersionMode,
-    pg_wire::{Connection, Row, random_id},
+    legacy_sha256::EVIDENCE,
+    pg_wire::{Connection, EngineFlavor, Row, random_id},
 };
 
 // Explicit qualification keeps role search_path defaults and temporary objects
@@ -16,11 +17,20 @@ pub(crate) const SCHEMA: &str = "_sylphx_migrate";
 const LOCK: &str = "_sylphx_migrate.writer_claim";
 pub(crate) const HISTORY: &str = "_sylphx_migrate.schema_migrations";
 
+// Session-scoped PostgreSQL advisory lock key ("DATA_MIGR" in ASCII).
+// PostgreSQL releases this lock automatically if the migrator process crashes
+// or disconnects, allowing a subsequent deploy to atomically reclaim any stale
+// `writer_claim` row whose recorded backend is absent from `pg_stat_activity`.
+const ADVISORY_LOCK_KEY: i64 = 0x4441_5441_4D49_4752;
+
 // Both servers enforce the primary key atomically. The token scopes deletion
-// to our own confirmed claim. No lease expiry can steal a slow writer's lock.
+// to our own confirmed claim. On stock PostgreSQL, a session-scoped advisory
+// lock plus `(backend_pid, backend_start)` provenance allows crash-safe
+// reclamation when the prior backend is proven gone and no index build runs.
 pub(crate) struct Writer<'a> {
     pub(crate) connection: Connection<'a>,
     token: Option<String>,
+    advisory_lock: bool,
 }
 
 pub(crate) fn approval_text(approvals: &[StatementApproval]) -> String {
@@ -40,6 +50,9 @@ impl<'a> Writer<'a> {
         mut conn: Connection<'a>,
         roles: &RuntimeRoles,
     ) -> Result<Self, Error> {
+        if conn.detect_flavor(Idle)? == EngineFlavor::StockPostgres {
+            return acquire_stock_postgres(conn, roles);
+        }
         const RETRIES: usize = 4;
         let token = random_id()?;
         let insert = format!("INSERT INTO {LOCK} (slot, owner) VALUES (1, '{token}')");
@@ -49,13 +62,14 @@ impl<'a> Writer<'a> {
                 matches!(e.sqlstate(), Some("42P01" | "3F000")) && conn.status() == Some(Idle)
             });
             if bootstrap {
-                claim = bootstrap_claim(&mut conn, &insert, roles);
+                claim = bootstrap_claim(&mut conn, &insert, roles, false);
             }
             match claim {
                 Ok(()) => {
                     return Ok(Self {
                         connection: conn,
                         token: Some(token),
+                        advisory_lock: false,
                     });
                 }
                 Err(e)
@@ -209,14 +223,27 @@ impl<'a> Writer<'a> {
         file: &MigrationFile,
         table_oid: u32,
     ) -> Result<(), Error> {
-        self.connection.command(
-            &format!(
-                "DELETE FROM {HISTORY} WHERE version = {} AND checksum = '{}' AND origin = 'native' AND completed = false AND concurrent_index_table_oid = {table_oid}",
-                file.version, file.checksum,
-            ),
-            Idle,
-            "DELETE 1",
-        )
+        let sql = format!(
+            "DELETE FROM {HISTORY} WHERE version = {} AND checksum = '{}' AND origin = 'native' AND completed = false AND concurrent_index_table_oid = {table_oid}",
+            file.version, file.checksum,
+        );
+        match self.connection.command(&sql, Idle, "DELETE 1") {
+            Ok(()) => Ok(()),
+            // Existing databases taken over by older releases may still have a
+            // redundant FK from SELECT-only `_sylphx_migrate.sha256_takeover_evidence`
+            // to `{HISTORY}`, which makes PostgreSQL's RI delete trigger fail
+            // with 42501 for non-superuser migrators. If current_user owns the
+            // evidence table, drop ONLY that redundant FK (preserving its
+            // read-only ACL) and retry the exact DELETE.
+            Err(err)
+                if err.sqlstate() == Some("42501")
+                    && self.connection.status() == Some(Idle)
+                    && drop_legacy_sha256_evidence_fk_if_owned(&mut self.connection) =>
+            {
+                self.connection.command(&sql, Idle, "DELETE 1")
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn complete_revision(
@@ -246,6 +273,10 @@ impl<'a> Writer<'a> {
 
     fn release(&mut self) -> Result<(), Error> {
         let Some(token) = self.token.take() else {
+            if self.advisory_lock && self.connection.status() == Some(Idle) {
+                self.advisory_lock = false;
+                let _ = unlock_advisory(&mut self.connection);
+            }
             return Ok(());
         };
         let conn = &mut self.connection;
@@ -257,16 +288,24 @@ impl<'a> Writer<'a> {
             // A timeout/disconnect may leave SQL executing server-side. Never
             // clear the claim from a different session or race that statement.
             None => {
+                self.advisory_lock = false;
                 return Err(Error::Protocol(
                     "cannot release a writer on an unsynchronized session",
                 ));
             }
         }
-        conn.command(
+        let delete_res = conn.command(
             &format!("DELETE FROM {LOCK} WHERE slot = 1 AND owner = '{token}'"),
             Idle,
             "DELETE 1",
-        )
+        );
+        if self.advisory_lock && conn.status() == Some(Idle) {
+            self.advisory_lock = false;
+            let unlock_res = unlock_advisory(conn);
+            delete_res?;
+            return unlock_res;
+        }
+        delete_res
     }
 }
 
@@ -278,10 +317,209 @@ impl Drop for Writer<'_> {
     }
 }
 
+fn acquire_stock_postgres<'a>(
+    mut conn: Connection<'a>,
+    roles: &RuntimeRoles,
+) -> Result<Writer<'a>, Error> {
+    let lock_res = conn.query(
+        &format!("SELECT pg_catalog.pg_try_advisory_lock({ADVISORY_LOCK_KEY}::pg_catalog.int8)"),
+        Idle,
+    )?;
+    match lock_res.rows.as_slice() {
+        [row]
+            if lock_res.tag == "SELECT 1"
+                && matches!(row.as_slice(), [Some(flag)] if flag == b"t") => {}
+        [row]
+            if lock_res.tag == "SELECT 1"
+                && matches!(row.as_slice(), [Some(flag)] if flag == b"f") =>
+        {
+            return Err(Error::WriterLockContention);
+        }
+        _ => return Err(Error::Protocol("cannot acquire migration advisory lock")),
+    }
+
+    let claim_result = acquire_stock_postgres_claim(&mut conn, roles);
+    match claim_result {
+        Ok(token) => Ok(Writer {
+            connection: conn,
+            token: Some(token),
+            advisory_lock: true,
+        }),
+        Err(err) => {
+            if conn.status() == Some(Idle) {
+                let _ = unlock_advisory(&mut conn);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn acquire_stock_postgres_claim(
+    conn: &mut Connection<'_>,
+    roles: &RuntimeRoles,
+) -> Result<String, Error> {
+    let token = random_id()?;
+    let insert = format!(
+        "INSERT INTO {LOCK} (slot, owner, backend_pid, backend_start, acquired_at) \
+         SELECT 1, '{token}', pg_catalog.pg_backend_pid(), a.backend_start, pg_catalog.clock_timestamp() \
+           FROM pg_catalog.pg_stat_activity AS a \
+          WHERE a.pid = pg_catalog.pg_backend_pid()"
+    );
+    let mut claim = conn.command(&insert, Idle, "INSERT 0 1");
+    if claim.as_ref().is_err_and(|e| {
+        matches!(e.sqlstate(), Some("42P01" | "3F000")) && conn.status() == Some(Idle)
+    }) {
+        claim = bootstrap_claim(conn, &insert, roles, true);
+    } else if claim
+        .as_ref()
+        .is_err_and(|e| e.sqlstate() == Some("42703") && conn.status() == Some(Idle))
+    {
+        upgrade_writer_claim_columns(conn, roles)?;
+        claim = conn.command(&insert, Idle, "INSERT 0 1");
+    }
+
+    match claim {
+        Ok(()) => Ok(token),
+        Err(e) if e.sqlstate() == Some("23505") && conn.status() == Some(Idle) => {
+            // We hold the session-scoped advisory lock; atomically reclaim the
+            // singleton row ONLY if its recorded `(backend_pid, backend_start)`
+            // is present, no matching live backend exists in `pg_stat_activity`
+            // (failing closed if another role's `backend_start` is masked NULL),
+            // and no concurrent index build is active in this database.
+            let reclaim = conn.query(
+                &format!(
+                    "UPDATE {LOCK} AS w \
+                        SET owner = '{token}', \
+                            backend_pid = pg_catalog.pg_backend_pid(), \
+                            backend_start = me.backend_start, \
+                            acquired_at = pg_catalog.clock_timestamp() \
+                       FROM ( \
+                           SELECT backend_start \
+                             FROM pg_catalog.pg_stat_activity \
+                            WHERE pid = pg_catalog.pg_backend_pid() \
+                       ) AS me \
+                      WHERE w.slot = 1 \
+                        AND w.backend_pid IS NOT NULL \
+                        AND w.backend_start IS NOT NULL \
+                        AND NOT EXISTS ( \
+                            SELECT 1 \
+                              FROM pg_catalog.pg_stat_activity AS a \
+                             WHERE a.pid = w.backend_pid \
+                               AND (a.backend_start IS NULL OR a.backend_start = w.backend_start) \
+                        ) \
+                        AND NOT EXISTS ( \
+                            SELECT 1 \
+                              FROM pg_catalog.pg_stat_progress_create_index AS p \
+                             WHERE p.datname = pg_catalog.current_database() \
+                        )"
+                ),
+                Idle,
+            )?;
+            if reclaim.tag == "UPDATE 1" {
+                Ok(token)
+            } else if reclaim.tag == "UPDATE 0" {
+                Err(Error::WriterLockContention)
+            } else {
+                Err(Error::Protocol("unexpected writer claim reclaim response"))
+            }
+        }
+        Err(e) if matches!(e.sqlstate(), Some("23505" | "55P03")) => {
+            Err(Error::WriterLockContention)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn upgrade_writer_claim_columns(
+    conn: &mut Connection<'_>,
+    roles: &RuntimeRoles,
+) -> Result<(), Error> {
+    conn.command("BEGIN", InTransaction, "BEGIN")?;
+    let res = (|| {
+        conn.command(
+            &format!(
+                "ALTER TABLE {LOCK} \
+                 ADD COLUMN IF NOT EXISTS backend_pid INTEGER, \
+                 ADD COLUMN IF NOT EXISTS backend_start TIMESTAMPTZ, \
+                 ADD COLUMN IF NOT EXISTS acquired_at TIMESTAMPTZ"
+            ),
+            InTransaction,
+            "ALTER TABLE",
+        )?;
+        roles.assert_ledger_read_only(conn, InTransaction)?;
+        conn.command("COMMIT", Idle, "COMMIT")
+    })();
+    if res.is_err() && matches!(conn.status(), Some(InTransaction | TxStatus::Failed)) {
+        conn.command("ROLLBACK", Idle, "ROLLBACK")?;
+    }
+    res
+}
+
+fn unlock_advisory(conn: &mut Connection<'_>) -> Result<(), Error> {
+    let res = conn.query(
+        &format!("SELECT pg_catalog.pg_advisory_unlock({ADVISORY_LOCK_KEY}::pg_catalog.int8)"),
+        Idle,
+    )?;
+    if res.tag == "SELECT 1"
+        && matches!(res.rows.as_slice(), [row] if matches!(row.as_slice(), [Some(flag)] if flag == b"t"))
+    {
+        Ok(())
+    } else {
+        Err(Error::Protocol("cannot release migration advisory lock"))
+    }
+}
+
+fn drop_legacy_sha256_evidence_fk_if_owned(conn: &mut Connection<'_>) -> bool {
+    if !matches!(conn.detect_flavor(Idle), Ok(EngineFlavor::StockPostgres)) {
+        return false;
+    }
+    let Ok(constraints) = conn.query(
+        &format!(
+            "SELECT pg_catalog.quote_ident(con.conname) \
+               FROM pg_catalog.pg_constraint AS con \
+               JOIN pg_catalog.pg_class AS c ON c.oid = con.conrelid \
+               JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+              WHERE n.nspname = '{SCHEMA}' \
+                AND c.relname = 'sha256_takeover_evidence' \
+                AND con.contype = 'f' \
+                AND con.confrelid = '{HISTORY}'::pg_catalog.regclass \
+                AND pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE')"
+        ),
+        Idle,
+    ) else {
+        return false;
+    };
+    if constraints.rows.is_empty() {
+        return false;
+    }
+    let mut dropped = 0usize;
+    for row in &constraints.rows {
+        let [Some(name_bytes)] = row.as_slice() else {
+            return false;
+        };
+        let Ok(quoted_name) = std::str::from_utf8(name_bytes) else {
+            return false;
+        };
+        if conn
+            .command(
+                &format!("ALTER TABLE {EVIDENCE} DROP CONSTRAINT {quoted_name}"),
+                Idle,
+                "ALTER TABLE",
+            )
+            .is_err()
+        {
+            return false;
+        }
+        dropped += 1;
+    }
+    dropped > 0
+}
+
 fn bootstrap_claim(
     conn: &mut Connection<'_>,
     insert: &str,
     roles: &RuntimeRoles,
+    with_backend_columns: bool,
 ) -> Result<(), Error> {
     // Only publish bootstrap DDL if this same transaction wins the claim. A
     // losing writer must not change the catalog under the current owner.
@@ -296,13 +534,16 @@ fn bootstrap_claim(
                 "CREATE SCHEMA",
             )?;
         }
-        conn.command(
-            &format!(
+        let table_ddl = if with_backend_columns {
+            format!(
+                "CREATE TABLE IF NOT EXISTS {LOCK} (slot INTEGER PRIMARY KEY, owner TEXT NOT NULL, backend_pid INTEGER, backend_start TIMESTAMPTZ, acquired_at TIMESTAMPTZ)"
+            )
+        } else {
+            format!(
                 "CREATE TABLE IF NOT EXISTS {LOCK} (slot INTEGER PRIMARY KEY, owner TEXT NOT NULL)"
-            ),
-            InTransaction,
-            "CREATE TABLE",
-        )?;
+            )
+        };
+        conn.command(&table_ddl, InTransaction, "CREATE TABLE")?;
         roles.assert_ledger_read_only(conn, InTransaction)?;
         conn.command(insert, InTransaction, "INSERT 0 1")?;
         conn.command("COMMIT", Idle, "COMMIT")

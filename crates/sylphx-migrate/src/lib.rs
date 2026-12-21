@@ -35,6 +35,7 @@ mod mcp_server;
 mod reconcile;
 mod release_safety;
 mod runner;
+mod runner_self_heal;
 mod runtime_roles;
 mod shadow_proof;
 mod sql_lint;

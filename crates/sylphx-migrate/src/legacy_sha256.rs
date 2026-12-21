@@ -12,7 +12,7 @@ use crate::{
     checksum::verify_checksum,
     execution::validate_policy,
     filename::VersionMode,
-    ledger::{HISTORY, Writer, read_history_if_exists_with_versions},
+    ledger::{Writer, read_history_if_exists_with_versions},
     legacy::{identifier_bytes, scalar, takeover_files},
     pg_wire::{Connection, EngineFlavor, Row},
     reconcile::insert_record,
@@ -114,8 +114,15 @@ fn import(
     }
     let conn = &mut writer.connection;
     let (schema, name) = table.names();
+    // Omit a FOREIGN KEY referencing `{HISTORY}`: once `{EVIDENCE}` is locked
+    // down to SELECT-only below, PostgreSQL's RI delete check (`SELECT ... FOR
+    // KEY SHARE` on `{EVIDENCE}`) requires UPDATE privilege on `{EVIDENCE}` and
+    // fails with 42501 for non-superuser migrators whenever an unrelated
+    // aborted native concurrent-index intent row is deleted from `{HISTORY}`.
+    // Both tables are populated atomically in this transaction and repeat
+    // takeover cross-checks them directly.
     conn.command(
-        &format!("CREATE TABLE {EVIDENCE} (version BIGINT PRIMARY KEY REFERENCES {HISTORY} (version), source TEXT NOT NULL, destructive_overrides TEXT[] NOT NULL, source_schema TEXT NOT NULL, source_table TEXT NOT NULL, source_oid OID NOT NULL)"),
+        &format!("CREATE TABLE {EVIDENCE} (version BIGINT PRIMARY KEY, source TEXT NOT NULL, destructive_overrides TEXT[] NOT NULL, source_schema TEXT NOT NULL, source_table TEXT NOT NULL, source_oid OID NOT NULL)"),
         InTransaction,
         "CREATE TABLE",
     )?;

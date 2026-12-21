@@ -40,9 +40,23 @@ impl LiveMigrator<'_> {
         let imported = sha256_lineage(&history);
         verify_files(files, hasher)?;
         // Self-heal an orphaned `completed = false` concurrent-index intent left by a
-        // prior failed lock_timeout/pre-build abort ONLY when the index is proven
-        // absent, no active index build is running, and no invalid shell remains.
-        heal_aborted_absent_index_intent(writer, files, &mut history, policy, safety, versions)?;
+        // prior failed/crashed run ONLY under writer lock when zero active builders
+        // exist in `pg_stat_progress_create_index`:
+        // - Absent: delete orphaned intent row so retry runs cleanly.
+        // - InvalidOnTarget: DROP INDEX CONCURRENTLY IF EXISTS, verify absent, delete intent.
+        // - PresentOrActive (valid/ready/live matching target): complete revision cleanly.
+        heal_aborted_concurrent_index_intent(
+            writer,
+            files,
+            &mut history,
+            policy,
+            safety,
+            versions,
+            roles,
+            self.explicit_runtime_acl,
+            &self.execution_roles,
+            imported,
+        )?;
         let (plan, admitted) = safety.prepare_with_mode(files, &history, policy, true, versions)?;
         let units = self.verify_plan(&mut writer.connection, &plan, &admitted, policy)?;
         if plan.pending.is_empty() && !roles.is_empty() {
@@ -66,7 +80,8 @@ impl LiveMigrator<'_> {
                 unit.lock_timeout_ms,
                 unit.statement_timeout_ms,
             )?;
-            self.execute_file(writer, file, unit, imported, &admitted)?;
+            self.execute_file(writer, file, unit, imported, &admitted)
+                .map_err(|e| e.with_version(file.version))?;
         }
         let units_executed = units.len();
         Ok(LiveExecutionReport {
@@ -83,38 +98,85 @@ impl LiveMigrator<'_> {
         plan: &MigrationPlan,
         admitted: &[FileAdmission],
     ) -> Result<(), Error> {
-        if admitted.iter().all(|file| file.grant_roles.is_empty()) {
+        let has_grants = admitted.iter().any(|file| !file.grant_roles.is_empty());
+        let has_policy_roles = admitted.iter().any(|file| !file.policy_roles.is_empty());
+        if !has_grants && !has_policy_roles {
             return Ok(());
         }
-        let result = conn.query("SELECT current_user, session_user", Idle)?;
-        let [row] = result.rows.as_slice() else {
-            return Err(Error::Protocol("expected two live migration role names"));
-        };
-        let [Some(current), Some(session)] = row.as_slice() else {
-            return Err(Error::Protocol("expected two live migration role names"));
-        };
-        if result.tag != "SELECT 1" || current.is_empty() || session.is_empty() {
-            return Err(Error::Protocol("expected two live migration role names"));
-        }
-        for (file, admission) in plan.pending.iter().zip(admitted) {
-            if admission.grant_roles.iter().any(|name| {
-                name.as_bytes() == current || name.as_bytes() == session || name == self.role
-            }) {
-                return Err(crate::PlanningError::SafetyGate {
-                    version: file.version,
-                    rule: SELF_GRANT,
-                }
-                .into());
+        if has_grants {
+            let result = conn.query("SELECT current_user, session_user", Idle)?;
+            let [row] = result.rows.as_slice() else {
+                return Err(Error::Protocol("expected two live migration role names"));
+            };
+            let [Some(current), Some(session)] = row.as_slice() else {
+                return Err(Error::Protocol("expected two live migration role names"));
+            };
+            if result.tag != "SELECT 1" || current.is_empty() || session.is_empty() {
+                return Err(Error::Protocol("expected two live migration role names"));
             }
-            if self.explicit_runtime_acl
-                && admission
+            for (file, admission) in plan.pending.iter().zip(admitted) {
+                if admission.grant_roles.iter().any(|name| {
+                    name.as_bytes() == current || name.as_bytes() == session || name == self.role
+                }) {
+                    return Err(crate::PlanningError::SafetyGate {
+                        version: file.version,
+                        rule: SELF_GRANT,
+                    }
+                    .into());
+                }
+                if self.explicit_runtime_acl
+                    && admission
+                        .grant_roles
+                        .iter()
+                        .any(|name| !self.runtime_roles.contains(name))
+                {
+                    return Err(Error::RuntimeRoles(
+                        "runtime GRANT target must be declared via --runtime-role in explicit ACL mode",
+                    ));
+                }
+            }
+        }
+        let referenced: BTreeSet<&str> = admitted
+            .iter()
+            .flat_map(|admission| {
+                admission
                     .grant_roles
                     .iter()
-                    .any(|name| !self.runtime_roles.contains(name))
-            {
-                return Err(Error::RuntimeRoles(
-                    "runtime GRANT target must be declared via --runtime-role in explicit ACL mode",
-                ));
+                    .chain(&admission.policy_roles)
+                    .map(String::as_str)
+            })
+            .collect();
+        if referenced.is_empty() {
+            return Ok(());
+        }
+        let literals = referenced
+            .iter()
+            .map(|name| format!("'{}'", name.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let existing_res = conn.query(
+            &format!("SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolname IN ({literals})"),
+            Idle,
+        )?;
+        if existing_res.tag != format!("SELECT {}", existing_res.rows.len()) {
+            return Err(Error::Protocol("cannot verify referenced PostgreSQL roles"));
+        }
+        let existing: BTreeSet<&[u8]> = existing_res
+            .rows
+            .iter()
+            .filter_map(|row| match row.as_slice() {
+                [Some(name)] => Some(name.as_slice()),
+                _ => None,
+            })
+            .collect();
+        for (file, admission) in plan.pending.iter().zip(admitted) {
+            for role in admission.grant_roles.iter().chain(&admission.policy_roles) {
+                if !existing.contains(role.as_bytes()) {
+                    return Err(Error::MissingRole {
+                        version: file.version,
+                        role: role.clone(),
+                    });
+                }
             }
         }
         Ok(())
@@ -221,6 +283,7 @@ impl LiveMigrator<'_> {
                         roles,
                         explicit_runtime_acl,
                         imported,
+                        exec_role,
                     );
                 }
                 if approvals.is_empty() {

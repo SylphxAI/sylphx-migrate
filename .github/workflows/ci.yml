@@ -106,6 +106,8 @@ jobs:
           sql "UPDATE $legacy SET checksum='$sha'"
           run import-data-migrate | grep -F 'imported=1 already_present=0'
           run import-data-migrate --json | grep -F '"already_present":1'
+          ./target/debug/sylphx-migrate lint --dir "$dir" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["clean"] and d["migrations"] == 1'
+          run plan --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["bootstrapped"] and d["pending"] == 0'
           run plan | grep -F 'already_applied=1 pending=0'
           run apply | grep -F 'applied=0 already_applied=1 units_executed=0'
           test "$(sql "SELECT 'legacy_items'::regclass::oid")" = "$oid"
@@ -120,6 +122,23 @@ jobs:
           sql "UPDATE $legacy SET statement_approvals=NULL, concurrent_index_table_oid=$oid"
           if run import-data-migrate; then exit 1; fi
           test "$(sql "SELECT count(*) FROM $native WHERE statement_approvals IS NULL AND concurrent_index_table_oid IS NULL")" = 1
+      - name: Verify crash recovery, restricted takeover and logical replication
+        env:
+          PGPASSWORD: sylphx_ci_password
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          psql -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET wal_level = logical"
+          docker restart "$PG_CONTAINER"
+          for i in {1..30}; do pg_isready -q && break; sleep 1; done
+          test "$(psql -XAtc 'SHOW wal_level')" = logical
+          for db in recovery_test takeover_test cdc_source cdc_target; do createdb "$db"; done
+          psql -X -v ON_ERROR_STOP=1 -d takeover_test -c "CREATE ROLE fixture_owner LOGIN PASSWORD 'sylphx_ci_password';
+            CREATE SCHEMA _sylphx_migrate AUTHORIZATION fixture_owner;
+            GRANT USAGE,CREATE ON SCHEMA public TO fixture_owner"
+          cargo test -p sylphx-migrate --test live_pg_takeover -- --ignored
       - name: Run live PG plan -> apply -> idempotence -> prove -> MCP E2E
         env:
           PGPASSWORD: sylphx_ci_password

@@ -2,6 +2,7 @@
 use super::*;
 use crate::json::write_escaped_str;
 use std::{fmt::Write as _, path::PathBuf, sync::Arc};
+use sylphx_pgwire::{OldTupleKind, ReplicaIdentity, TupleColumn, TupleData};
 
 /// Deliver one `application/json` POST per commit using the caller's HTTP client.
 /// `post` receives a stream-local idempotency key and the body. Namespace the

@@ -2,6 +2,7 @@
 use super::*;
 use std::sync::Arc;
 use sylphx_pgwire::TruncateOptions;
+use sylphx_pgwire::{OldTupleKind, TupleData};
 
 /// One row operation or atomic multi-table truncate. Descriptors are versioned:
 /// a subsequent Relation message cannot reinterpret already buffered rows.

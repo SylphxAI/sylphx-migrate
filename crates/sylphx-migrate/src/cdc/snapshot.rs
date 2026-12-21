@@ -5,23 +5,27 @@ use std::collections::{BTreeSet, HashMap};
 use sylphx_pgwire::{Lsn, TxStatus};
 
 use super::{
-    CdcConfig, CdcEndpoint, TableName, check_apply_tag, quote_ident, quote_literal, text_field,
+    CdcConfig, CdcEndpoint, TableName,
+    baseline::compute_scope_fingerprint,
+    quote_ident, quote_literal, text_field,
     truncate::{build_snapshot_truncate_sql, verify_target_truncate_triggers},
-    watermark::upsert_watermark,
+    watermark::commit_snapshot_watermark,
 };
 use crate::{
     LiveMigrateError as Error,
     pg_wire::{Connection, Row},
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn perform_consistent_snapshot(
     source: &CdcEndpoint<'_>,
     dst: &mut Connection<'_>,
     snapshot_name: &str,
     config: &CdcConfig,
+    source_identity: &str,
     existing_filtered: &BTreeSet<TableName>,
     consistent_point: Lsn,
-) -> Result<(u64, BTreeSet<TableName>), Error> {
+) -> Result<(u64, BTreeSet<TableName>, BTreeSet<TableName>), Error> {
     let mut src_sql = Connection::connect(
         source.addr,
         source.role,
@@ -41,6 +45,8 @@ pub(super) fn perform_consistent_snapshot(
     let pub_sql = build_publication_tables_query(&config.publication_name, config.skip_rls);
     let metadata = src_sql.query(&pub_sql, TxStatus::InTransaction)?;
     let plans = snapshot_plans(config, &metadata.rows)?;
+    let scope_fingerprint = compute_scope_fingerprint(config, source.role, &metadata.rows)?;
+    let baseline_tables: BTreeSet<TableName> = plans.keys().cloned().collect();
     let mut all_filtered = existing_filtered.clone();
     for (table, plan) in &plans {
         if plan.filtered {
@@ -119,26 +125,15 @@ pub(super) fn perform_consistent_snapshot(
                 .and_then(|s| s.parse::<u64>().ok())
                 .ok_or(Error::Protocol("invalid snapshot COPY count"))?;
         }
-        upsert_watermark(
+        commit_snapshot_watermark(
             dst,
-            &config.watermark_table,
-            &config.slot_name,
+            config,
             consistent_point,
-            0,
+            source_identity,
+            &scope_fingerprint,
+            &baseline_tables,
+            &all_filtered,
             TxStatus::InTransaction,
-        )?;
-        let filtered_vec: Vec<&TableName> = all_filtered.iter().collect();
-        let filtered_json = serde_json::to_string(&filtered_vec)
-            .map_err(|_| Error::Protocol("failed to encode filtered_tables metadata"))?;
-        let update_filtered = format!(
-            "UPDATE public.{} SET filtered_tables = {} WHERE slot_name = {}",
-            quote_ident(&config.watermark_table),
-            quote_literal(&filtered_json),
-            quote_literal(&config.slot_name),
-        );
-        check_apply_tag(
-            &update_filtered,
-            &dst.query(&update_filtered, TxStatus::InTransaction)?.tag,
         )?;
         Ok(())
     })();
@@ -147,7 +142,7 @@ pub(super) fn perform_consistent_snapshot(
     match res {
         Ok(()) => {
             dst.command("COMMIT", TxStatus::Idle, "COMMIT")?;
-            Ok((total_rows, all_filtered))
+            Ok((total_rows, all_filtered, baseline_tables))
         }
         Err(err) => {
             if dst.status().is_some() {
@@ -230,7 +225,16 @@ pub(super) fn build_publication_tables_query(publication: &str, skip_rls: bool) 
         ""
     };
     format!(
-        "SELECT pt.schemaname, pt.tablename, pg_catalog.array_to_json(pt.attnames), pt.rowfilter, c.relkind \
+        "SELECT pt.schemaname, pt.tablename, pg_catalog.array_to_json(pt.attnames), pt.rowfilter, c.relkind, \
+         pg_catalog.json_build_object(\
+           'role', current_user, \
+           'bypass_rls', COALESCE((SELECT r.rolbypassrls FROM pg_catalog.pg_roles r WHERE r.rolname = current_user), false), \
+           'rls', COALESCE((SELECT t.rowsecurity FROM pg_catalog.pg_tables t WHERE t.schemaname = pt.schemaname AND t.tablename = pt.tablename), false), \
+           'force_rls', c.relforcerowsecurity, \
+           'policies', COALESCE((SELECT pg_catalog.json_agg(pg_catalog.json_build_array(\
+             p.policyname, p.permissive, p.roles, p.cmd, p.qual, p.with_check\
+           ) ORDER BY p.policyname) FROM pg_catalog.pg_policies p WHERE p.schemaname = pt.schemaname AND p.tablename = pt.tablename), '[]'::json)\
+         )::text \
          FROM pg_catalog.pg_publication_tables pt \
          JOIN pg_catalog.pg_namespace n ON n.nspname = pt.schemaname \
          JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename \
