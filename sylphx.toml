@@ -1,0 +1,5 @@
+[ci]
+standard = "5-gate"
+classes = ["release"]
+formal = "none"
+formal_reason = "Standalone pure-Rust migration CLI/library (not in core_formal_required_repos); verified by strict cargo fmt/clippy -D warnings, crates.io-only SPDX license audit, workspace tests, static musl ELF/ldd verification, and live PostgreSQL 17 + 18 takeover/crash-recovery/CDC/MCP E2E suites."

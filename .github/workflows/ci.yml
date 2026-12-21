@@ -1,242 +1,55 @@
 name: CI
 
 on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
-  pull_request:
   workflow_call:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+  pull-requests: read
+  checks: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  static-musl:
-    name: Verify static Linux binary
+  gates:
+    if: ${{ github.repository_id == '1504386779' && github.event.repository.visibility == 'public' }}
+    uses: SylphxAI/.github/.github/workflows/standard-ci.yml@main
+    with:
+      conformance-mode: enforce
+      static-cmd: bash scripts/ci-static.sh
+      formal-cmd: ""
+      contracts-cmd: bash scripts/ci-contracts.sh
+      chaos-cmd: ""
+      e2e-cmd: bash scripts/ci-live-postgres-e2e.sh
+      live-probe-cmd: ""
+
+  # Top-level verdict publishes exact check name `ci-ok` required by rulesets
+  # and tree-verified-check (never nested `gates / ci-ok`), and fails closed if
+  # `gates` is skipped when admission is refused.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [gates]
     runs-on: ubuntu-latest
-    env:
-      CC_x86_64_unknown_linux_musl: musl-gcc
-      RUSTFLAGS: -C target-feature=+crt-static
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: SylphxAI/.github/.github/actions/ci-ok@main
         with:
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - name: Install musl toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin sylphx-migrate
-      - name: Verify static Linux binary and version output
-        env:
-          BIN: target/x86_64-unknown-linux-musl/release/sylphx-migrate
-        run: |
-          set -euo pipefail
-          file "$BIN" | grep -E 'statically linked|static-pie linked'
-          # ldd can return nonzero for static executables.
-          deps=$(ldd "$BIN" 2>&1 || true)
-          versions=$(readelf --version-info "$BIN")
-          if grep -E 'libc[.]so|GLIBC_' <<< "$deps $versions"; then
-            exit 1
-          fi
-          version=$("$BIN" --version 2> "$RUNNER_TEMP/version.stderr")
-          cat "$RUNNER_TEMP/version.stderr" >&2
-          test ! -s "$RUNNER_TEMP/version.stderr"
-          echo "$version"
-          [[ $version =~ ^sylphx-migrate[[:blank:]][0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]
-
-  check:
-    name: Format, Clippy, Unit Tests & Supply Chain
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Verify public crates.io-only supply chain & permissive OSS licenses
-        run: |
-          python3 - <<'PY'
-          import json, pathlib, re, subprocess
-          lock = pathlib.Path("Cargo.lock").read_text()
-          bad_src = [l for l in lock.splitlines() if l.strip().startswith("source =") and "crates.io-index" not in l]
-          assert not bad_src, f"Non-crates.io dependency source found: {bad_src}"
-          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version=1", "--locked"], text=True))
-          disallowed = re.compile(r"\b(GPL|AGPL|LGPL|SSPL|BSL|BUSL|PROPRIETARY)\b", re.I)
-          for pkg in meta["packages"]:
-              lic = pkg.get("license") or ""
-              assert lic, f"Missing SPDX license on {pkg['name']} {pkg['version']}"
-              assert not disallowed.search(lic), f"Disallowed copyleft/proprietary license on {pkg['name']}: {lic}"
-          print(f"Supply-chain & license check PASS ({len(meta['packages'])} packages)")
-          PY
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-
-  live-postgres-e2e:
-    name: Live PostgreSQL ${{ matrix.pg }} E2E & MCP Handshake
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        pg: ["17", "18"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.pg }}
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: sylphx_ci_password
-          POSTGRES_DB: app_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build sylphx-migrate binary
-        run: cargo build --locked --bin sylphx-migrate
-      - name: Fail closed and adopt data-migrate history without replay
-        env:
-          PGPASSWORD: sylphx_ci_password
-        run: |
-          set -euo pipefail
-          export PGHOST=127.0.0.1 PGUSER=postgres
-          createdb legacy_test
-          export PGDATABASE=legacy_test
-          sql() { psql -X -v ON_ERROR_STOP=1 -Atc "$1"; }
-          dir=$(mktemp -d)
-          file="$dir/20261220000001_create_items.sql"
-          echo 'CREATE TABLE legacy_items (id bigint PRIMARY KEY);' > "$file"
-          sha=$(sha256sum "$file" | cut -d' ' -f1)
-          legacy=_data_migrate._data_schema_migrations
-          native=_sylphx_migrate.schema_migrations
-          sql "CREATE SCHEMA _data_migrate;
-               CREATE TABLE $legacy (version bigint PRIMARY KEY, checksum text NOT NULL, origin text NOT NULL, completed boolean NOT NULL);
-               INSERT INTO $legacy VALUES (20261220000001, '$sha', 'native', true);"
-          psql -X -v ON_ERROR_STOP=1 -f "$file"
-          oid=$(sql "SELECT 'legacy_items'::regclass::oid")
-          run() {
-            ./target/debug/sylphx-migrate "$@" --dir "$dir" --addr 127.0.0.1:5432 \
-              --user "$PGUSER" --database "$PGDATABASE" --password-env PGPASSWORD
-          }
-          for action in plan apply; do
-            if run "$action" > "$dir.log" 2>&1; then exit 1; fi
-            grep -F 'run import-data-migrate first' "$dir.log"
-            test "$(sql "SELECT to_regclass('$native') IS NULL")" = t
-          done
-          sql "UPDATE $legacy SET completed=false"
-          if run import-data-migrate; then exit 1; fi
-          sql "UPDATE $legacy SET completed=true, checksum=repeat('0',64)"
-          if run import-data-migrate; then exit 1; fi
-          test "$(sql "SELECT to_regclass('$native') IS NULL")" = t
-          sql "UPDATE $legacy SET checksum='$sha'"
-          run import-data-migrate | grep -F 'imported=1 already_present=0'
-          run import-data-migrate --json | grep -F '"already_present":1'
-          ./target/debug/sylphx-migrate lint --dir "$dir" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["clean"] and d["migrations"] == 1'
-          run plan --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["bootstrapped"] and d["pending"] == 0'
-          run plan | grep -F 'already_applied=1 pending=0'
-          run apply | grep -F 'applied=0 already_applied=1 units_executed=0'
-          test "$(sql "SELECT 'legacy_items'::regclass::oid")" = "$oid"
-          test "$(sql "SELECT * FROM $legacy")" = "20261220000001|$sha|native|t"
-          createdb -T legacy_test index_test
-          cargo test -p sylphx-migrate --test ledger_api -- --ignored
-          # Recheck optional evidence on a repeat, even if core fields still match.
-          sql "ALTER TABLE $legacy ADD COLUMN statement_approvals text,
-               ADD COLUMN concurrent_index_table_oid bigint;
-               UPDATE $legacy SET statement_approvals='unverified';"
-          if run import-data-migrate; then exit 1; fi
-          sql "UPDATE $legacy SET statement_approvals=NULL, concurrent_index_table_oid=$oid"
-          if run import-data-migrate; then exit 1; fi
-          test "$(sql "SELECT count(*) FROM $native WHERE statement_approvals IS NULL AND concurrent_index_table_oid IS NULL")" = 1
-      - name: Verify crash recovery, restricted takeover and logical replication
-        env:
-          PGPASSWORD: sylphx_ci_password
-          PGHOST: 127.0.0.1
-          PGUSER: postgres
-          PG_CONTAINER: ${{ job.services.postgres.id }}
-        run: |
-          set -euo pipefail
-          psql -X -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET wal_level = logical"
-          docker restart "$PG_CONTAINER"
-          for i in {1..30}; do pg_isready -q && break; sleep 1; done
-          test "$(psql -XAtc 'SHOW wal_level')" = logical
-          for db in recovery_test takeover_test cdc_source cdc_target; do createdb "$db"; done
-          psql -X -v ON_ERROR_STOP=1 -d takeover_test -c "CREATE ROLE fixture_owner LOGIN PASSWORD 'sylphx_ci_password';
-            CREATE SCHEMA _sylphx_migrate AUTHORIZATION fixture_owner;
-            GRANT USAGE,CREATE ON SCHEMA public TO fixture_owner"
-          cargo test -p sylphx-migrate --test live_pg_takeover -- --ignored
-      - name: Run live PG plan -> apply -> idempotence -> prove -> MCP E2E
-        env:
-          PGPASSWORD: sylphx_ci_password
-        run: |
-          set -euo pipefail
-          BIN="./target/debug/sylphx-migrate"
-          "$BIN" --version
-
-          mkdir -p /tmp/e2e-migs
-          cat <<'SQL' > /tmp/e2e-migs/20261220000001_create_items.sql
-          CREATE TABLE app_items (
-            id bigint PRIMARY KEY,
-            name text NOT NULL,
-            created_at timestamptz NOT NULL DEFAULT now()
-          );
-          SQL
-
-          "$BIN" lint --dir /tmp/e2e-migs
-          "$BIN" audit --dir /tmp/e2e-migs --json > /tmp/audit.json
-
-          set +e
-          PLAN1=$("$BIN" plan --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD)
-          PLAN_RC=$?
-          set -e
-          echo "$PLAN1"
-          test "$PLAN_RC" -eq 3 -o "$PLAN_RC" -eq 0
-          echo "$PLAN1" | grep -q "already_applied=0 pending=1"
-
-          "$BIN" apply --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD
-          COUNT=$(psql -h 127.0.0.1 -U postgres -d app_test -tAc "SELECT count(*) FROM _sylphx_migrate.schema_migrations WHERE version = 20261220000001 AND completed = true;")
-          test "$COUNT" -eq 1
-          psql -h 127.0.0.1 -U postgres -d app_test -c "INSERT INTO app_items (id, name) VALUES (1, 'verified');"
-
-          # Idempotence: replay of CREATE TABLE without IF NOT EXISTS would hard-fail, and re-plan must show 0 pending
-          PLAN2=$("$BIN" plan --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD)
-          echo "$PLAN2"
-          echo "$PLAN2" | grep -q "already_applied=1 pending=0"
-          "$BIN" apply --dir /tmp/e2e-migs --addr 127.0.0.1:5432 --user postgres --database app_test --password-env PGPASSWORD
-
-          # Isolated shadow dry-run proof on a fresh disposable database
-          psql -h 127.0.0.1 -U postgres -d app_test -c "CREATE DATABASE shadow_proof_db;"
-          "$BIN" prove --dir /tmp/e2e-migs --shadow-url "postgres://postgres:${PGPASSWORD}@127.0.0.1:5432/shadow_proof_db" --json > /tmp/prove.json
-          python3 -c "import json; d=json.load(open('/tmp/prove.json')); assert d.get('passed') is True, d; print('prove ok:', d.get('receipt_sha256'))"
-
-          # Live MCP JSON-RPC 2.0 handshake, notification silence, 6 tools, tools/call
-          python3 - "$BIN" <<'PY'
-          import json, subprocess, sys
-          bin_path = sys.argv[1]
-          msgs = [
-              {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}},
-              {"jsonrpc":"2.0","method":"notifications/initialized"},
-              {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
-              {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"migrate_audit_sql","arguments":{"sql":"CREATE INDEX idx_bad ON users(email);"}}},
-              {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"migrate_diff","arguments":{"current_sql":"CREATE TABLE t(id bigint PRIMARY KEY);","desired_sql":"CREATE TABLE t(id bigint PRIMARY KEY, email text NOT NULL);"}}},
-          ]
-          p = subprocess.run([bin_path, "mcp"], input="\n".join(json.dumps(m) for m in msgs) + "\n", text=True, capture_output=True, check=True)
-          lines = [json.loads(l) for l in p.stdout.splitlines() if l.strip()]
-          assert len(lines) == 4, f"Expected 4 replies, got {len(lines)}"
-          assert lines[0]["id"] == 1 and lines[0]["result"]["protocolVersion"] == "2025-03-26"
-          assert lines[1]["id"] == 2 and len(lines[1]["result"]["tools"]) == 6
-          audit_res = json.loads(lines[2]["result"]["content"][0]["text"])
-          assert audit_res["errors"] >= 1 and any(f["code"] == "MIG104" for f in audit_res["findings"])
-          diff_res = json.loads(lines[3]["result"]["content"][0]["text"])
-          assert len(diff_res["ops"]) == 1 and diff_res["ops"][0]["lock"]["requires_online_ddl"] is True
-          print("MCP JSON-RPC 2.0 E2E PASS")
-          PY
+          needs: ${{ toJSON(needs) }}
+          required: gates

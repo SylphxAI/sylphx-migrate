@@ -1,0 +1,67 @@
+{
+  "entries": [
+    {
+      "path": "crates/sylphx-migrate/tests/ledger_api.rs",
+      "test": "guarded_execution_checks_optional_evidence_and_releases_writer",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-migrate/tests/ledger_api.rs",
+      "test": "inspect_incomplete_index_preserves_intent",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-migrate/tests/live_pg_takeover.rs",
+      "test": "recover_dead_writer_and_three_index_states",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18 with wal_level=logical.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-migrate/tests/live_pg_takeover.rs",
+      "test": "readonly_evidence_does_not_block_aborted_index_cleanup",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18 with non-superuser fixture_owner.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-migrate/tests/live_pg_takeover.rs",
+      "test": "logical_snapshot_scope_and_duplicate_replay",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18 with wal_level=logical.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-migrate/tests/live_pg_takeover.rs",
+      "test": "journal_drizzle_takeover",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-migrate/tests/live_pg_takeover.rs",
+      "test": "journal_prisma_takeover",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-pgwire/src/backend.rs",
+      "test": "bench_sylphx_pgwire_zero_copy",
+      "reason": "Manual --release microbenchmark for zero-copy DataRow streaming; excluded from pre-merge CI per non-deterministic timing policy.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    },
+    {
+      "path": "crates/sylphx-pgwire/src/backend.rs",
+      "test": "bench_sylphx_pgwire_codec",
+      "reason": "Manual --release microbenchmark for pgwire framing hot paths; excluded from pre-merge CI per non-deterministic timing policy.",
+      "reviewed_at": "2026-12-21",
+      "expires_at": "2027-03-19"
+    }
+  ]
+}
