@@ -35,7 +35,7 @@ pub(super) enum Request {
     McpTools,
     McpServe,
     Audit(AuditCliOptions),
-    ImportPreview(ImportPreviewCliOptions),
+    JournalImport(Box<JournalImportCliOptions>),
     CdcFollow(Box<CdcFollowOptions>),
     Preflight(String, Target),
     Diff(DiffOptions),
@@ -50,7 +50,12 @@ pub(super) struct AuditCliOptions {
     pub(super) strict_advisories: bool,
 }
 
-pub(super) struct ImportPreviewCliOptions {
+pub(super) struct JournalImportCliOptions {
+    pub(super) export_dir: Option<PathBuf>,
+    pub(super) target: Option<Target>,
+    pub(super) schema: String,
+    pub(super) table: String,
+    pub(super) policy: ExecutionPolicy,
     pub(super) source: &'static str,
     pub(super) dir: PathBuf,
     pub(super) json: bool,
@@ -220,11 +225,36 @@ impl Request {
                 } else {
                     "prisma"
                 };
-                Ok(Self::ImportPreview(ImportPreviewCliOptions {
+                let export_dir = flags.remove("--export-dir").map(PathBuf::from);
+                let policy = parse_policy(&mut flags)?;
+                if !flags.is_empty() && !flags.contains_key("--addr") {
+                    return Err("live import options require --addr".into());
+                }
+                let (schema, table) = if action == Action::ImportDrizzle {
+                    ("drizzle", "__drizzle_migrations")
+                } else {
+                    ("public", "_prisma_migrations")
+                };
+                let schema = optional_utf8(&mut flags, "--legacy-schema")?
+                    .unwrap_or_else(|| schema.to_owned());
+                let table = optional_utf8(&mut flags, "--legacy-table")?
+                    .unwrap_or_else(|| table.to_owned());
+                LegacyTable::new(&schema, &table).map_err(|e| e.to_string())?;
+                let target = if flags.contains_key("--addr") {
+                    Some(Target::parse(flags, policy.max_statement_timeout_ms)?)
+                } else {
+                    None
+                };
+                Ok(Self::JournalImport(Box::new(JournalImportCliOptions {
+                    export_dir,
+                    target,
+                    schema,
+                    table,
+                    policy,
                     source,
                     dir,
                     json,
-                }))
+                })))
             }
             Action::Diff | Action::OnlinePlan => {
                 let current = required_utf8(&mut flags, "--current")?;

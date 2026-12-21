@@ -4,11 +4,11 @@ Zero-lock-in, pure-Rust PostgreSQL schema migration engine, AST lock-safety lint
 
 - **100% Apache-2.0 Open Source, Zero Vendor Lock-in:** Plain SQL files on disk. Connects over standard PostgreSQL Wire Protocol v3 (TLS 1.3 + SCRAM-SHA-256-PLUS) to **any** PostgreSQL 14–18 database (local Docker, AWS RDS, Neon, Supabase, CloudNativePG, self-hosted PG, or Sylphx Data). No Sylphx account, no API key, no proprietary HCL/DSL.
 - **Pure Rust (`#![forbid(unsafe_code)]`):** Single binary with zero C FFI (`libpq`), zero Go runtime, and 100% public `crates.io` permissive OSS dependencies.
-- **Agent-Native First (CLI + Live MCP Stdio Server):** Deterministic `--json` output, clean exit codes, zero interactive prompts, and a built-in JSON-RPC 2.0 MCP server (`sylphx-migrate mcp`, protocol `2025-03-26`) for Claude Code, Codex, Cursor, and Spiron.
+- **Agent-Native First (CLI + Live MCP Stdio Server):** Deterministic `--json` output, clean exit codes, zero interactive prompts, and a built-in JSON-RPC 2.0 MCP server (`sylphx-migrate mcp`, protocol `2025-03-26`) for Claude Code, Codex, and Cursor.
 - **Pure-Rust PG Lock-Safety AST Linter (`audit`):** Powered by `sylphx-sql` — catches `SET NOT NULL` full table scans (`MIG110`), `ADD COLUMN ... NOT NULL` without constant `DEFAULT`, volatile column defaults (`MIG112`), `GENERATED ... STORED` rewrites (`MIG102`), non-concurrent index creation/deletion (`MIG104`/`MIG105`), table/column renames (`MIG111`), `ALTER COLUMN TYPE` rewrites (`MIG102`), `ADD PRIMARY KEY`/`UNIQUE` without `USING INDEX` (`MIG115`), `ADD FOREIGN KEY`/`CHECK` without `NOT VALID` (`MIG103`), `REINDEX`/`REFRESH MATERIALIZED VIEW` locks, `SET UNLOGGED`, `LOCK TABLE`/`TRUNCATE`/`CLUSTER`/`VACUUM FULL`, and schema type hygiene (`char(n)`, `timestamp`, `money`, 32-bit PKs).
 - **Online DDL Planning & Shadow Proof:** 6-stage Expand / Dual-Write / Batched Backfill / Validate / Atomic Swap / Contract planning (`online-plan`) and isolated shadow dry-run proofs emitting deterministic SHA-256 receipts (`prove`).
 - **Legacy Migration Interop:**
-  - **Live Database Ledger Takeover** (cryptographically verifies applied DB ledger rows before adopting without replay): `import-data-migrate`, `import-atlas`, `import-sqlx`, `import-sha256`.
+  - **Live Database Ledger Takeover** (cryptographically verifies applied DB ledger rows before adopting without replay): `import-data-migrate`, `import-atlas`, `import-sqlx`, `import-sha256`, `import-drizzle`, `import-prisma`.
   - **Offline Checksum Preview** (verifies local migration journals/files & SHA-256 digests without mutating the database): `import-drizzle`, `import-prisma`.
 
 ## Command & Dialect Support Matrix
@@ -19,8 +19,16 @@ Zero-lock-in, pure-Rust PostgreSQL schema migration engine, AST lock-safety lint
 | `diff`, `online-plan` | Full declarative diff & 6-stage online plans | Declarative diff via `--dialect mysql|sqlite` |
 | `plan`, `apply`, `prove`, `preflight`, `reconcile-concurrent-index` | Full live PostgreSQL Wire v3 execution | PostgreSQL only |
 | `import-data-migrate`, `import-atlas`, `import-sqlx`, `import-sha256` | Live cryptographic ledger takeover | PostgreSQL only |
-| `import-drizzle`, `import-prisma` | Offline directory & SHA-256 preview | Offline directory & SHA-256 preview |
+| `import-drizzle`, `import-prisma` | Live SHA-256 takeover or offline preview; optional flat SQL export | Offline directory & SHA-256 preview |
 | `mcp` | Live JSON-RPC 2.0 stdio server (6 executable tools) | Same (offline tools + live PG `migrate_prove`) |
+
+### Drizzle and Prisma cutover
+
+Run `sylphx-migrate import-drizzle --dir drizzle --export-dir native --json` or `sylphx-migrate import-prisma --dir prisma/migrations --export-dir native --json`. Without `--addr` this is an offline preview; omit `--export-dir` to write nothing.
+
+For live PostgreSQL, stop legacy writers first. Add `--addr 127.0.0.1:5432 --user migrator --database app --password-env PGPASSWORD` (use the normal TLS flags for remote hosts). Override `drizzle.__drizzle_migrations` or `public._prisma_migrations` with `--legacy-schema` and `--legacy-table`. Drizzle requires an exact SHA-256 and millisecond timestamp prefix, with distinct increasing UTC seconds across the entire journal. Prisma verifies finished rows, ignores rolled-back attempts and rejects unfinished migrations.
+
+Export includes pending files, preserves SQL bytes and refuses conflicting files. Use a dedicated output directory. Only after successful live takeover, run `sylphx-migrate apply --dir native` with the same connection flags to execute pending SQL only.
 
 ## Quick Start (Reproducible End-to-End)
 
@@ -73,7 +81,7 @@ sylphx-migrate apply --dir ./migrations --addr 127.0.0.1:5432 --user postgres --
 sylphx-migrate prove --dir ./migrations --shadow-url "postgres://postgres:${PGPASSWORD}@127.0.0.1:5432/shadow_db" --json
 ```
 
-### 4. Start the Native MCP Server (Claude Code / Cursor / Codex / Spiron)
+### 4. Start the Native MCP Server (Claude Code / Cursor / Codex)
 
 ```sh
 sylphx-migrate mcp

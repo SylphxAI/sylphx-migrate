@@ -288,3 +288,172 @@ fn logical_snapshot_scope_and_duplicate_replay() {
         matches!(connect(incremental),Err(Error::Protocol(msg)) if msg.contains("incremental"))
     );
 }
+
+// The CI cluster runs this binary in parallel. Give each source its own fresh
+// database rather than resetting another test's native ledger.
+#[test]
+#[ignore = "requires disposable PostgreSQL cluster and psql"]
+fn journal_drizzle_takeover() {
+    journal_takeover("drizzle");
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL cluster and psql"]
+fn journal_prisma_takeover() {
+    journal_takeover("prisma");
+}
+
+fn journal_takeover(source: &str) {
+    use std::fs;
+    use sylphx_migrate::{export_canonical_dir, load_drizzle_dir, load_prisma_dir};
+    let db_name = format!("{source}_test_{}", std::process::id());
+    let db = db_name.as_str();
+    sql("postgres", &format!("CREATE DATABASE {db}"));
+    let user = std::env::var("PGUSER").unwrap();
+    let pw = std::env::var("PGPASSWORD").unwrap();
+    let m = runner(db, &user, &pw);
+    let root = std::env::temp_dir().join(db);
+    let out = root.join("flat");
+    fs::create_dir(&root).unwrap();
+    let drizzle = source == "drizzle";
+    let mut entries = Vec::new();
+    for i in 0..3 {
+        let ddl = format!("CREATE TABLE public.item_{i} (id bigint PRIMARY KEY);");
+        if i < 2 {
+            sql(db, &ddl);
+        }
+        if drizzle {
+            let tag = format!("000{i}_item");
+            entries.push(serde_json::json!({"idx":i,"when":1704067200000_i64+i*1000,"tag":tag}));
+            fs::write(root.join(format!("{tag}.sql")), ddl).unwrap();
+        } else {
+            let dir = root.join(format!("2024010100000{i}_item"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("migration.sql"), ddl).unwrap();
+        }
+    }
+    let report = if drizzle {
+        fs::create_dir(root.join("meta")).unwrap();
+        fs::write(
+            root.join("meta/_journal.json"),
+            serde_json::json!({"entries":entries}).to_string(),
+        )
+        .unwrap();
+        load_drizzle_dir(&root).unwrap()
+    } else {
+        load_prisma_dir(&root).unwrap()
+    };
+    let a = &report.migrations[0].sha256_hex;
+    let b = &report.migrations[1].sha256_hex;
+    let takeover = || {
+        if drizzle {
+            m.takeover_drizzle(LegacyTable::DRIZZLE_DEFAULT, &report.migrations)
+        } else {
+            m.takeover_prisma(LegacyTable::PRISMA_DEFAULT, &report.migrations)
+        }
+    };
+    let reject = |stmt: &str| {
+        sql(db, stmt);
+        assert!(matches!(
+            takeover(),
+            Err(Error::InvalidLegacyHistory { .. })
+        ));
+        if !sql(db, &format!("SELECT to_regclass('{HISTORY}')")).is_empty() {
+            assert_eq!(sql(db, &format!("SELECT count(*) FROM {HISTORY}")), "0");
+        }
+    };
+    if drizzle {
+        let table = "drizzle.__drizzle_migrations";
+        sql(
+            db,
+            &format!(
+                "CREATE SCHEMA drizzle; CREATE TABLE {table}(id serial PRIMARY KEY,hash text,created_at bigint)"
+            ),
+        );
+        reject(&format!(
+            "INSERT INTO {table} VALUES (2,'{b}',1704067201000)"
+        ));
+        reject(&format!(
+            "INSERT INTO {table} VALUES (1,'bad',1704067200000)"
+        ));
+        reject(&format!(
+            "UPDATE {table} SET hash='{a}' WHERE id=1; INSERT INTO {table} VALUES (3,'bad',1),(4,'bad',2)"
+        ));
+        sql(db, &format!("DELETE FROM {table} WHERE id>2"));
+    } else {
+        let table = "public._prisma_migrations";
+        sql(
+            db,
+            &format!(
+                "CREATE TABLE {table}(migration_name text, checksum text, finished_at timestamptz, rolled_back_at timestamptz)"
+            ),
+        );
+        reject(&format!(
+            "INSERT INTO {table} VALUES ('20240101000000_item','{a}',now(),null),('20240101000001_item','old',null,now()),('20240101000001_item','bad',null,null)"
+        ));
+        reject(&format!(
+            "UPDATE {table} SET finished_at=now() WHERE checksum='bad'"
+        ));
+        sql(
+            db,
+            &format!("UPDATE {table} SET checksum='{b}' WHERE checksum='bad'"),
+        );
+    }
+    assert_eq!(takeover().unwrap().imported, 2);
+    assert_eq!(takeover().unwrap().already_present, 2);
+    for (i, digest) in [a, b].iter().enumerate() {
+        assert_eq!(
+            sql(
+                db,
+                &format!(
+                    "SELECT checksum FROM {HISTORY} WHERE completed AND origin='{source}_takeover' AND version=2024010100000{i}"
+                )
+            ),
+            **digest
+        );
+    }
+    export_canonical_dir(&report, &out).unwrap();
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 3);
+    let run = |action: &str, dir: &std::path::Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sylphx-migrate"));
+        if action.starts_with("import-") {
+            cmd.args([action, "--json", "--export-dir"]).arg(&out);
+        } else {
+            cmd.arg(action);
+        }
+        let output = cmd
+            .arg("--dir")
+            .arg(dir)
+            .args([
+                "--addr",
+                "127.0.0.1:5432",
+                "--database",
+                db,
+                "--user",
+                &user,
+                "--password-env",
+                "PGPASSWORD",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&format!("import-{source}"), &root);
+    for _ in 0..2 {
+        run("apply", &out);
+        assert_eq!(sql(db, "SELECT 'public.item_2'::regclass"), "item_2");
+        assert_eq!(
+            sql(
+                db,
+                &format!("SELECT count(*) FROM {HISTORY} WHERE completed")
+            ),
+            "3"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+    sql("postgres", &format!("DROP DATABASE {db}"));
+}

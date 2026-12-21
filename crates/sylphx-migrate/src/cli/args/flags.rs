@@ -8,10 +8,12 @@ impl Action {
             self,
             ImportAtlas | ImportSqlx | ImportSha256 | ImportDataMigrate
         );
+        let dual = matches!(self, ImportDrizzle | ImportPrisma);
         let live = runtime || import || self == Preflight;
         let bounded = matches!(self, Lint | Plan | Apply);
         let schema = matches!(self, Diff | Prove | OnlinePlan);
         match name {
+            "--export-dir" | "--legacy-schema" | "--legacy-table" => dual,
             "--dir" => {
                 runtime
                     || import
@@ -41,7 +43,7 @@ impl Action {
             }
             "--sql" => matches!(self, Preflight | Audit),
             "--addr" | "--user" | "--database" | "--password-file" | "--password-env"
-            | "--tls-ca-cert" | "--tls-server-name" | "--io-timeout-ms" => live,
+            | "--tls-ca-cert" | "--tls-server-name" | "--io-timeout-ms" => live || dual,
             _ => false,
         }
     }

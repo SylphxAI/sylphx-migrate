@@ -19,7 +19,7 @@ use sylphx_migrate::{
 };
 
 use args::{
-    Action, AuditCliOptions, DiffOptions, ImportPreviewCliOptions, OnlinePlanOptions, Options,
+    Action, AuditCliOptions, DiffOptions, JournalImportCliOptions, OnlinePlanOptions, Options,
     ProveOptions, Request,
 };
 use files::{Files, NativeSha256, read_schema_spec, read_schema_sql_text};
@@ -38,8 +38,8 @@ pub(super) const USAGE: &str = concat!(
     "       sylphx-migrate online-plan --current <sql|empty> --desired <sql> [--dialect postgres|mysql|sqlite]\n",
     "           [--batch-size <n>] [--throttle-ms <ms>] [timeout options] [--json]\n",
     "       sylphx-migrate audit (--sql <file> | --dir <path>) [--strict-advisories] [--json]\n",
-    "       sylphx-migrate import-drizzle --dir <path> [--json]\n",
-    "       sylphx-migrate import-prisma --dir <path> [--json]\n",
+    "       sylphx-migrate import-drizzle --dir <path> [--export-dir <out>] [--json] [live options]\n",
+    "       sylphx-migrate import-prisma --dir <path> [--export-dir <out>] [--json] [live options]\n           live: --addr <host:port> --user <role> --database <db> [credential and TLS options] [--legacy-schema <schema>] [--legacy-table <table>]\n",
     "       sylphx-migrate mcp\n",
     "       sylphx-migrate mcp-tools\n",
     "       sylphx-migrate cdc follow --source-addr <host:port> --source-user <user> --source-database <db>\n",
@@ -90,7 +90,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, Stri
             serve_mcp_stdio(stdin.lock(), stdout.lock())?;
         }
         Request::Audit(options) => return run_audit(&options),
-        Request::ImportPreview(options) => return run_import_preview(&options),
+        Request::JournalImport(options) => return run_journal_import(&options),
         Request::CdcFollow(options) => return cdc::run_cdc_follow(&options),
         Request::Preflight(path, target) => {
             // Bound DNS, authentication, parsing and partial network reads together.
@@ -487,12 +487,41 @@ fn run_audit(options: &AuditCliOptions) -> Result<ExitCode, String> {
     })
 }
 
-fn run_import_preview(options: &ImportPreviewCliOptions) -> Result<ExitCode, String> {
+fn run_journal_import(options: &JournalImportCliOptions) -> Result<ExitCode, String> {
     let report = match options.source {
         "drizzle" => load_drizzle_dir(&options.dir)?,
         "prisma" => load_prisma_dir(&options.dir)?,
         other => return Err(format!("unsupported source: {other}")),
     };
+    if let Some(out) = &options.export_dir {
+        sylphx_migrate::export_canonical_dir(&report, out)?;
+    }
+    if let Some(target) = &options.target {
+        let (addr, tls, secret) = target.connect_options()?;
+        let migrator = LiveMigrator::new(
+            addr,
+            &target.user,
+            &target.database,
+            transport(&tls, &secret),
+            target.io_timeout,
+        );
+        let table = LegacyTable::new(&options.schema, &options.table).map_err(|e| e.to_string())?;
+        let result = if options.source == "drizzle" {
+            migrator.takeover_drizzle_with_policy(table, &report.migrations, &options.policy)
+        } else {
+            migrator.takeover_prisma_with_policy(table, &report.migrations, &options.policy)
+        }
+        .map_err(|e| live_error(&e))?;
+        if options.json {
+            println!(
+                "{}",
+                serde_json::json!({"source":report.source,"imported":result.imported,"already_present":result.already_present,"count":report.count,"migrations":report.migrations})
+            );
+        } else {
+            print_import(result);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if options.json {
         println!(
             "{}",

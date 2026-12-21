@@ -24,6 +24,17 @@ pub struct LegacyTable<'a> {
 }
 
 impl<'a> LegacyTable<'a> {
+    /// Default Drizzle Kit ledger.
+    pub const DRIZZLE_DEFAULT: Self = Self {
+        schema: "drizzle",
+        table: "__drizzle_migrations",
+    };
+    /// Default Prisma Migrate ledger.
+    pub const PRISMA_DEFAULT: Self = Self {
+        schema: "public",
+        table: "_prisma_migrations",
+    };
+
     /// The original data-migrate history table.
     pub const DATA_MIGRATE_DEFAULT: Self = Self {
         schema: "_data_migrate",
