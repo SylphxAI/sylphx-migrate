@@ -23,3 +23,10 @@ sylphx-sql = { path = "../sylphx-sql", version = "0.2.2" }
 
 [lints]
 workspace = true
+
+[features]
+lean-oracle = []
+
+[[test]]
+name = "lean_differential"
+required-features = ["lean-oracle"]
