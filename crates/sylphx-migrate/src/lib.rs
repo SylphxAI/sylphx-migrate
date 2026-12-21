@@ -3,11 +3,16 @@
 #![forbid(unsafe_code)]
 
 mod admission;
+pub use admission::{
+    AdmissionDiagnostic, AdmissionOptions, AdmissionReport, ApprovalDirectiveSpec,
+    FunctionGrantEvidence, ReservedSchemaRule, StatementApproval, inspect_admission,
+};
 mod baseline;
 mod data_migrate;
 mod snapshot;
-pub use baseline::LegacyLintBaseline;
+pub use baseline::{BaselineEntryView, BaselineFinding, LegacyLintBaseline};
 pub use snapshot::{IncompleteIndexState, LedgerEntry, LedgerSnapshot};
+pub use statements::{SqlStatementSpan, split_sql_statement_spans};
 pub mod cdc;
 mod checksum;
 mod concurrent_index;
@@ -81,7 +86,10 @@ pub use online_ddl::{
     compile_online_ddl_plan,
 };
 pub use pg_wire::LiveTransport;
-pub use phase::{ReleasePhasePolicy, classify_migration_phase, classify_release_phase};
+pub use phase::{
+    ContractStatementEvidence, MigrationPhaseReport, ReleasePhasePolicy, classify_migration_phase,
+    classify_release_phase, has_contract_phase_header, inspect_migration_phase,
+};
 pub use planning_error::PlanningError;
 pub use policy::{SafetyPolicy, SafetyViolation, StatementOp, evaluate_safety_gates};
 pub use reconcile::{

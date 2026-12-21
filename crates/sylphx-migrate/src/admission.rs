@@ -46,12 +46,21 @@ const TRANSACTION: &str =
     "MIG108: remove explicit transaction control; the runner owns transaction boundaries";
 const RESERVED: &str = "MIG109: migration SQL cannot reference reserved ledger objects";
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct StatementApproval {
-    pub(crate) statement: usize,
-    pub(crate) code: &'static str,
-    pub(crate) ticket: String,
-    pub(crate) reason: String,
+#[path = "admission_report.rs"]
+mod report;
+pub use report::*;
+
+/// Review bound to one statement and its required gate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatementApproval {
+    /// One-based statement number.
+    pub statement: usize,
+    /// Approved rule identifier.
+    pub code: &'static str,
+    /// Review ticket.
+    pub ticket: String,
+    /// Stated reason for the exception.
+    pub reason: String,
 }
 
 fn preceding_directive<'a>(
@@ -217,6 +226,27 @@ fn literal_seed(change: &DataChange) -> bool {
         && matches!(&source.body, SetExpr::Values(rows) if rows.iter().flatten().all(|expr| matches!(expr, Expr::Literal(_))))
 }
 
+fn transaction_word(word: &str) -> bool {
+    [
+        "begin",
+        "start",
+        "commit",
+        "end",
+        "rollback",
+        "abort",
+        "savepoint",
+        "release",
+        "prepare",
+    ]
+    .iter()
+    .any(|w| word.eq_ignore_ascii_case(w))
+}
+
+fn reserved(kind: &TokenKind) -> bool {
+    matches!(kind, TokenKind::Ident { value, .. } if matches!(value.as_str(),
+            SCHEMA | "_data_migrate" | "schema_migrations" | "_data_schema_migrations" | "_sqlx_migrations" | "atlas_schema_revisions" | "__drizzle_migrations" | "_prisma_migrations"))
+}
+
 pub(crate) fn inspect(
     versions: VersionMode,
     file: &MigrationFile,
@@ -228,10 +258,7 @@ pub(crate) fn inspect(
     };
     let tokens = tokenize(&file.sql).map_err(|_| refuse(LEX))?;
     // Inspect real identifiers, not words buried in comments or strings.
-    if tokens.iter().any(|t| {
-        matches!(&t.kind, TokenKind::Ident { value, .. } if matches!(value.as_str(),
-            SCHEMA | "_data_migrate" | "schema_migrations" | "_data_schema_migrations" | "_sqlx_migrations" | "atlas_schema_revisions" | "__drizzle_migrations" | "_prisma_migrations"))
-    }) {
+    if tokens.iter().any(|t| reserved(&t.kind)) {
         return Err(refuse(RESERVED));
     }
     let mut spans = Vec::new();
@@ -265,20 +292,7 @@ pub(crate) fn inspect(
             // Include aliases/unsupported forms even if the AST cannot express
             // them. Match only the first unquoted token of a statement.
             let word = &file.sql[t.span.start..t.span.end];
-            if [
-                "begin",
-                "start",
-                "commit",
-                "end",
-                "rollback",
-                "abort",
-                "savepoint",
-                "release",
-                "prepare",
-            ]
-            .iter()
-            .any(|w| word.eq_ignore_ascii_case(w))
-            {
+            if transaction_word(word) {
                 return Err(refuse(TRANSACTION));
             }
         }
@@ -290,262 +304,358 @@ pub(crate) fn inspect(
             version: file.version,
         });
     }
-    let mut tenant = BTreeMap::<_, (bool, bool)>::new();
     let mut admitted = FileAdmission::default();
-    let mut fresh = BTreeSet::new();
-    let mut operation_count = 0;
-    let mut timeout_count = 0;
-    let mut validating = false;
-    let mut concurrent_drop_count = 0;
-    let mut unguarded_concurrent_drop = false;
-    for (i, (statement, &(lower, start))) in statements.iter().zip(&spans).enumerate() {
-        let concurrent = StatementSafetySummary::inspect(statement).concurrently;
-        let is_drop_index = matches!(
-            statement,
-            Statement::Ddl(ddl) if matches!(ddl.as_ref(), Ddl::Drop(drop) if drop.kind == ObjectKind::Index)
-        );
-        if concurrent && !is_drop_index && statements.len() != 1 {
-            return Err(refuse(CONCURRENT));
+    let input = AdmissionInput {
+        sql: &file.sql,
+        options,
+        extra: None,
+        spans: &spans,
+        allow_seed: versions.sequential(file.version),
+        decl,
+    };
+    let parsed = statements.iter().map(Some).collect::<Vec<_>>();
+    input.check(&parsed, &mut admitted, |_, rule| Err(refuse(rule)))?;
+    Ok(admitted)
+}
+
+struct AdmissionInput<'a> {
+    sql: &'a str,
+    options: &'a SqlLintOptions,
+    extra: Option<&'a AdmissionOptions>,
+    spans: &'a [(usize, usize)],
+    allow_seed: bool,
+    decl: Option<ConcurrentIndexDeclaration>,
+}
+
+impl AdmissionInput<'_> {
+    fn key<'a>(&self, name: &'a [String]) -> &'a [String] {
+        let Some(options) = self.extra else {
+            return table_key(name);
+        };
+        if matches!(name,[schema,_] if *schema==options.sql_lint.default_schema.to_ascii_lowercase())
+        {
+            &name[1..]
+        } else {
+            name
         }
-        let mut required = None;
-        match statement {
-            Statement::Setting(Setting::Set(_, name, _)) if setting_name(name).is_some() => {
-                timeout_count += 1
+    }
+
+    // Planning stops on the first failure. Inspection records it and continues
+    // with the same AST checks, including cross-statement proofs.
+    fn check<E>(
+        &self,
+        statements: &[Option<&Statement>],
+        admitted: &mut FileAdmission,
+        mut emit: impl FnMut(usize, &'static str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let options = self.options;
+
+        let mut tenant = BTreeMap::<_, (usize, bool, bool)>::new();
+
+        let mut fresh = BTreeSet::new();
+        let mut operation_count = 0;
+        let mut timeout_count = 0;
+        let mut validating = Vec::new();
+        let mut drops = Vec::new();
+        let mut create_index = 0;
+        let mut unguarded_concurrent_drop = false;
+        for (i, (statement, &(lower, start))) in statements.iter().zip(self.spans).enumerate() {
+            let Some(statement) = *statement else {
+                continue;
+            };
+            let concurrent = StatementSafetySummary::inspect(statement).concurrently;
+            let is_drop_index = matches!(
+                statement,
+                Statement::Ddl(ddl) if matches!(ddl.as_ref(), Ddl::Drop(drop) if drop.kind == ObjectKind::Index)
+            );
+            if concurrent && !is_drop_index && statements.len() != 1 {
+                emit(i, CONCURRENT)?;
             }
-            Statement::Ddl(ddl) => {
-                operation_count += 1;
-                match ddl.as_ref() {
-                    Ddl::Table(table) if has_implicit_columns(table) => {
-                        return Err(refuse(UNSUPPORTED));
-                    }
-                    Ddl::Table(table)
-                        if table.persistence.is_none()
-                            && !matches!(table.name.as_slice(), [schema, _] if schema == "pg_temp" || schema.starts_with("pg_temp_")) =>
-                    {
-                        if !table.if_not_exists
-                            && matches!(table.name.len(), 1 | 2)
-                            && table.name.iter().all(|part| part.len() <= 63)
+            let mut required = None;
+            match statement {
+                Statement::Setting(Setting::Set(_, name, _)) if setting_name(name).is_some() => {
+                    timeout_count += 1
+                }
+                Statement::Ddl(ddl) => {
+                    operation_count += 1;
+                    match ddl.as_ref() {
+                        Ddl::Table(table) if has_implicit_columns(table) => {
+                            emit(i, UNSUPPORTED)?;
+                        }
+                        Ddl::Table(table)
+                            if table.persistence.is_none()
+                                && !matches!(table.name.as_slice(), [schema, _] if schema == "pg_temp" || schema.starts_with("pg_temp_")) =>
                         {
-                            fresh.insert(table_key(&table.name));
-                        }
-                        if explicit_tenant(&file.sql, lower, start)
-                            || table.elements.iter().any(|el| {
-                                matches!(el, TableElement::Column(c) if
-                                    ["org_id", "organization_id", "tenant_id", "project_id"]
-                                        .iter().any(|key| key.eq_ignore_ascii_case(&c.name)) ||
-                                    options.tenant_key_columns.iter().any(|key| key.eq_ignore_ascii_case(&c.name)))
-                            })
-                        {
-                            tenant.insert(table_key(&table.name), (false, false));
-                        }
-                    }
-                    Ddl::AlterTable(table) => {
-                        for action in &table.actions {
-                            match action {
-                                AlterAction::AddColumn(_, column) => {
-                                    check_add_column(column).map_err(refuse)?
-                                }
-                                AlterAction::Type(..) => return Err(refuse(COLUMN_TYPE)),
-                                AlterAction::AddConstraint {
-                                    constraint,
-                                    not_valid,
-                                } if matches!(
-                                    constraint.kind,
-                                    ConstraintKind::Check(..) | ConstraintKind::Foreign(..)
-                                ) =>
-                                {
-                                    if !not_valid {
-                                        return Err(refuse(CONSTRAINT));
-                                    }
-                                }
-                                AlterAction::ValidateConstraint(_) => {
-                                    if table.actions.len() != 1 {
-                                        return Err(refuse(VALIDATE));
-                                    }
-                                    validating = true;
-                                }
-                                AlterAction::DropColumn(..) | AlterAction::DropConstraint(..) => {
-                                    required = Some(("MIG105", DESTRUCTIVE))
-                                }
-                                AlterAction::RowSecurity(mode @ ("ENABLE" | "FORCE")) => {
-                                    if let Some((enabled, forced)) =
-                                        tenant.get_mut(table_key(&table.name))
-                                    {
-                                        *enabled |= *mode == "ENABLE";
-                                        *forced |= *mode == "FORCE";
-                                    }
-                                }
-                                AlterAction::Default(..) | AlterAction::Null(_, false) => {}
-                                _ => return Err(refuse(UNSUPPORTED)),
-                            }
-                        }
-                    }
-                    Ddl::Index(index) => {
-                        if !concurrent && !fresh.contains(table_key(&index.table)) {
-                            return Err(refuse(INDEX));
-                        }
-                        if !concurrent && let [name] = index.table.as_slice() {
-                            // Built-in virtual catalogs also exist on engines
-                            // whose pg_class only lists stored relations.
-                            if name.starts_with("pg_") {
-                                return Err(refuse(INDEX));
-                            }
-                            admitted
-                                .catalog_checks
-                                .insert(i - timeout_count, name.clone());
-                        }
-                        if concurrent {
-                            admitted.concurrent_index = Some(
-                                ConcurrentIndex::from_ast(index)
-                                    .ok_or_else(|| refuse(CREATE_CONCURRENT))?,
-                            );
-                        }
-                    }
-                    Ddl::Drop(drop) if drop.kind == ObjectKind::Index => {
-                        if !concurrent {
-                            return Err(refuse(INDEX));
-                        }
-                        if drop.objects.len() != 1 || drop.cascade == Some(true) {
-                            return Err(refuse(CONCURRENT));
-                        }
-                        concurrent_drop_count += 1;
-                        if !drop.if_exists {
-                            unguarded_concurrent_drop = true;
-                        }
-                        required = Some(("MIG105", DESTRUCTIVE));
-                    }
-                    Ddl::Drop(drop) if drop.kind == ObjectKind::Table => {
-                        for object in &drop.objects {
-                            // An ambiguous/truncated name is not proof of
-                            // identity. Discard the proof rather than guess.
-                            if matches!(object.name.len(), 1 | 2)
-                                && object.name.iter().all(|p| p.len() <= 63)
+                            if !table.if_not_exists
+                                && matches!(table.name.len(), 1 | 2)
+                                && table.name.iter().all(|part| part.len() <= 63)
                             {
-                                fresh.remove(table_key(&object.name));
-                            } else {
-                                fresh.clear();
+                                fresh.insert(self.key(&table.name));
+                            }
+                            let marked = self.extra.is_some_and(|o| {
+                                crate::statements::leading_comments(self.sql, lower, start)
+                                    .iter()
+                                    .any(|line| {
+                                        let body = line[2..].trim_ascii();
+                                        o.tenant_markers.iter().any(|marker| marker == body)
+                                    })
+                            });
+                            let has_key = table.elements.iter().any(|element| {
+                                let TableElement::Column(column) = element else {
+                                    return false;
+                                };
+                                ["org_id", "organization_id", "tenant_id", "project_id"]
+                                    .into_iter()
+                                    .chain(options.tenant_key_columns.iter().map(String::as_str))
+                                    .any(|key| key.eq_ignore_ascii_case(&column.name))
+                            });
+                            if marked || has_key || explicit_tenant(self.sql, lower, start) {
+                                tenant.insert(self.key(&table.name), (i, false, false));
                             }
                         }
-                        required = Some(("MIG105", DESTRUCTIVE));
-                    }
-                    Ddl::Drop(drop) if drop.kind == ObjectKind::Policy => {
-                        required = Some(("MIG105", DESTRUCTIVE));
-                    }
-                    Ddl::Truncate(..) => required = Some(("MIG105", DESTRUCTIVE)),
-                    Ddl::Function(f) if !f.is_procedure => {
-                        required = Some(("MIG002", REVIEWED_OBJECT));
-                    }
-                    Ddl::Trigger(_) | Ddl::CreateSequence(_) | Ddl::View(true, ..) => {
-                        required = Some(("MIG002", REVIEWED_OBJECT));
-                    }
-                    Ddl::Grant(grant)
-                        if !grant.option
-                            && grant.cascade != Some(true)
-                            && matches!(
-                                grant.target,
-                                Some(GrantTarget::Objects(
-                                    ObjectKind::Table
-                                        | ObjectKind::Schema
-                                        | ObjectKind::Sequence
-                                        | ObjectKind::Function
-                                        | ObjectKind::Procedure,
-                                    _
-                                ))
-                            ) =>
-                    {
-                        for grantee in &grant.grantees {
-                            // Compare only names that cannot be truncated or folded
-                            // differently by a server running a different encoding.
-                            let name = match grantee {
-                                Principal::Special("PUBLIC") if grant.revoke => continue,
-                                // PostgreSQL treats quoted lowercase "public" as PUBLIC too.
-                                Principal::Role(name) if name == "public" && grant.revoke => {
+                        Ddl::AlterTable(table) => {
+                            for action in &table.actions {
+                                match action {
+                                    AlterAction::AddColumn(_, column) => {
+                                        if let Err(rule) = check_add_column(column) {
+                                            emit(i, rule)?;
+                                        }
+                                    }
+                                    AlterAction::Type(..) => emit(i, COLUMN_TYPE)?,
+                                    AlterAction::AddConstraint {
+                                        constraint,
+                                        not_valid,
+                                    } if matches!(
+                                        constraint.kind,
+                                        ConstraintKind::Check(..) | ConstraintKind::Foreign(..)
+                                    ) =>
+                                    {
+                                        if !not_valid {
+                                            emit(i, CONSTRAINT)?;
+                                        }
+                                    }
+                                    AlterAction::ValidateConstraint(_) => {
+                                        if table.actions.len() != 1 {
+                                            emit(i, VALIDATE)?;
+                                        }
+                                        validating.push(i);
+                                    }
+                                    AlterAction::DropColumn(..)
+                                    | AlterAction::DropConstraint(..) => {
+                                        required = Some(("MIG105", DESTRUCTIVE))
+                                    }
+                                    AlterAction::RowSecurity(mode @ ("ENABLE" | "FORCE")) => {
+                                        if let Some((_, enabled, forced)) =
+                                            tenant.get_mut(self.key(&table.name))
+                                        {
+                                            *enabled |= *mode == "ENABLE";
+                                            *forced |= *mode == "FORCE";
+                                        }
+                                    }
+                                    AlterAction::Default(..) | AlterAction::Null(_, false) => {}
+                                    _ => emit(i, UNSUPPORTED)?,
+                                }
+                            }
+                        }
+                        Ddl::Index(index) => {
+                            if !concurrent && !fresh.contains(self.key(&index.table)) {
+                                emit(i, INDEX)?;
+                            }
+                            if !concurrent && let [name] = index.table.as_slice() {
+                                // Built-in virtual catalogs also exist on engines
+                                // whose pg_class only lists stored relations.
+                                if name.starts_with("pg_") {
+                                    emit(i, INDEX)?;
+                                }
+                                admitted
+                                    .catalog_checks
+                                    .insert(i - timeout_count, name.clone());
+                            }
+                            if concurrent {
+                                create_index = i;
+                                admitted.concurrent_index = ConcurrentIndex::from_ast(index);
+                                if admitted.concurrent_index.is_none() {
+                                    emit(i, CREATE_CONCURRENT)?;
+                                }
+                            }
+                        }
+                        Ddl::Drop(drop) if drop.kind == ObjectKind::Index => {
+                            if !concurrent {
+                                emit(i, INDEX)?;
+                            }
+                            if drop.objects.len() != 1 || drop.cascade == Some(true) {
+                                emit(i, CONCURRENT)?;
+                            }
+                            drops.push(i);
+                            if !drop.if_exists {
+                                unguarded_concurrent_drop = true;
+                            }
+                            required = Some(("MIG105", DESTRUCTIVE));
+                        }
+                        Ddl::Drop(drop) if drop.kind == ObjectKind::Table => {
+                            for object in &drop.objects {
+                                // An ambiguous/truncated name is not proof of
+                                // identity. Discard the proof rather than guess.
+                                if matches!(object.name.len(), 1 | 2)
+                                    && object.name.iter().all(|p| p.len() <= 63)
+                                {
+                                    fresh.remove(self.key(&object.name));
+                                } else {
+                                    fresh.clear();
+                                }
+                            }
+                            required = Some(("MIG105", DESTRUCTIVE));
+                        }
+                        Ddl::Drop(drop) if drop.kind == ObjectKind::Policy => {
+                            required = Some(("MIG105", DESTRUCTIVE));
+                        }
+                        Ddl::Truncate(..) => required = Some(("MIG105", DESTRUCTIVE)),
+                        Ddl::Function(f) if !f.is_procedure => {
+                            required = Some(("MIG002", REVIEWED_OBJECT));
+                        }
+                        Ddl::Trigger(_) | Ddl::CreateSequence(_) | Ddl::View(true, ..) => {
+                            required = Some(("MIG002", REVIEWED_OBJECT));
+                        }
+                        Ddl::Grant(grant)
+                            if !grant.option
+                                && grant.cascade != Some(true)
+                                && matches!(
+                                    grant.target,
+                                    Some(GrantTarget::Objects(
+                                        ObjectKind::Table
+                                            | ObjectKind::Schema
+                                            | ObjectKind::Sequence
+                                            | ObjectKind::Function
+                                            | ObjectKind::Procedure,
+                                        _
+                                    ))
+                                ) =>
+                        {
+                            for grantee in &grant.grantees {
+                                // Compare only names that cannot be truncated or folded
+                                // differently by a server running a different encoding.
+                                let name = match grantee {
+                                    Principal::Special("PUBLIC") if grant.revoke => continue,
+                                    // PostgreSQL treats quoted lowercase "public" as PUBLIC too.
+                                    Principal::Role(name) if name == "public" && grant.revoke => {
+                                        continue;
+                                    }
+                                    Principal::Role(name) if name != "public" => name,
+                                    _ => {
+                                        emit(i, UNSUPPORTED)?;
+                                        continue;
+                                    }
+                                };
+                                if name.is_empty() || name.len() > 63 || !name.is_ascii() {
+                                    emit(i, UNSUPPORTED)?;
                                     continue;
                                 }
-                                Principal::Role(name) if name != "public" => name,
-                                _ => return Err(refuse(UNSUPPORTED)),
-                            };
-                            if name.is_empty() || name.len() > 63 || !name.is_ascii() {
-                                return Err(refuse(UNSUPPORTED));
+                                admitted.grant_roles.insert(name.clone());
                             }
-                            admitted.grant_roles.insert(name.clone());
+                            required = Some(("MIG002", REVIEWED_OBJECT));
                         }
-                        required = Some(("MIG002", REVIEWED_OBJECT));
-                    }
-                    Ddl::Schema(s) if s.owner.is_none() && s.elements.is_empty() => {}
-                    Ddl::Policy(policy) => {
-                        for role in &policy.roles {
-                            collect_policy_role(&mut admitted.policy_roles, role)
-                                .map_err(refuse)?;
-                        }
-                    }
-                    Ddl::AlterPolicy(alter) => {
-                        if let Some(roles) = &alter.roles {
-                            for role in roles {
-                                collect_policy_role(&mut admitted.policy_roles, role)
-                                    .map_err(refuse)?;
+                        Ddl::Schema(s) if s.owner.is_none() && s.elements.is_empty() => {}
+                        Ddl::Policy(policy) => {
+                            for role in &policy.roles {
+                                if let Err(rule) =
+                                    collect_policy_role(&mut admitted.policy_roles, role)
+                                {
+                                    emit(i, rule)?;
+                                }
                             }
                         }
+                        Ddl::AlterPolicy(alter) => {
+                            for role in alter.roles.as_deref().unwrap_or_default() {
+                                if let Err(rule) =
+                                    collect_policy_role(&mut admitted.policy_roles, role)
+                                {
+                                    emit(i, rule)?;
+                                }
+                            }
+                        }
+                        Ddl::View(false, ..) | Ddl::Comment(_) => {}
+                        _ => emit(i, UNSUPPORTED)?,
                     }
-                    Ddl::View(false, ..) | Ddl::Comment(_) => {}
-                    _ => return Err(refuse(UNSUPPORTED)),
+                }
+                // Only literal seed rows in opted-in short files; all other gates still apply.
+                Statement::Dml(change) if self.allow_seed && literal_seed(change) => {
+                    operation_count += 1;
+                }
+                Statement::Transaction(_) => emit(i, TRANSACTION)?,
+                _ => emit(i, UNSUPPORTED)?,
+            }
+            let note = preceding_directive(self.sql, lower, start, "sylphx-migrate:approve")
+                .or_else(|| preceding_directive(self.sql, lower, start, "data-migrate:approve"))
+                .map(|note| (note, None))
+                .or_else(|| {
+                    self.extra?.approval_directives.iter().find_map(|spec| {
+                        let raw = preceding_directive(self.sql, lower, start, &spec.prefix)?;
+                        (raw.is_empty() || raw.starts_with(char::is_whitespace))
+                            .then_some((raw, spec.fixed_rule_id))
+                    })
+                });
+            if let Some((code, diagnostic)) = required {
+                let approval = note.and_then(|(raw, fixed)| {
+                    let raw = raw.strip_prefix(' ')?;
+                    match fixed {
+                        Some(id) if id == code => {
+                            bind_approval(&format!("{id} {raw}"), code, i + 1)
+                        }
+                        Some(_) => None,
+                        None => bind_approval(raw, code, i + 1),
+                    }
+                });
+                if let Some(approval) = approval {
+                    admitted.approvals.push(approval);
+                } else {
+                    emit(i, diagnostic)?;
+                }
+            } else if note
+                .is_some_and(|(note, _)| note.is_empty() || note.starts_with(char::is_whitespace))
+            {
+                emit(i, UNUSED_APPROVAL)?;
+            }
+        }
+        if operation_count != 1 {
+            for i in validating {
+                emit(i, VALIDATE)?;
+            }
+        }
+        if operation_count == 0 && timeout_count == statements.len() {
+            emit(0, UNSUPPORTED)?;
+        }
+        if !drops.is_empty() {
+            if drops.len() != operation_count
+                || (unguarded_concurrent_drop && statements.len() != 1)
+            {
+                for i in drops {
+                    emit(i, CONCURRENT)?;
                 }
             }
-            // Only literal seed rows in opted-in short files; all other gates still apply.
-            Statement::Dml(change) if versions.sequential(file.version) && literal_seed(change) => {
-                operation_count += 1;
+            admitted.concurrent_index_drops = true;
+        }
+        for (i, enabled, forced) in tenant.into_values() {
+            if !(enabled && forced) {
+                emit(i, RLS)?;
             }
-            Statement::Transaction(_) => return Err(refuse(TRANSACTION)),
-            _ => return Err(refuse(UNSUPPORTED)),
         }
-        let note = preceding_directive(&file.sql, lower, start, "sylphx-migrate:approve")
-            .or_else(|| preceding_directive(&file.sql, lower, start, "data-migrate:approve"));
-        if let Some((code, diagnostic)) = required {
-            let approval = note
-                .and_then(|n| n.strip_prefix(' '))
-                .and_then(|raw| bind_approval(raw, code, i + 1))
-                .ok_or_else(|| refuse(diagnostic))?;
-            admitted.approvals.push(approval);
-        } else if note.is_some_and(|note| note.is_empty() || note.starts_with(char::is_whitespace))
+        if let Some(decl) = &self.decl {
+            if !admitted
+                .concurrent_index
+                .as_ref()
+                .is_some_and(|index| index.matches_declaration(decl))
+            {
+                emit(create_index, CONCURRENT_DECL_RULE)?;
+            }
+        } else if admitted
+            .concurrent_index
+            .as_ref()
+            .is_some_and(ConcurrentIndex::is_null_predicate)
         {
-            return Err(refuse(UNUSED_APPROVAL));
+            emit(create_index, CREATE_CONCURRENT)?;
         }
+        Ok(())
     }
-    if validating && operation_count != 1 {
-        return Err(refuse(VALIDATE));
-    }
-    if operation_count == 0 {
-        return Err(refuse(UNSUPPORTED));
-    }
-    if concurrent_drop_count > 0 {
-        if concurrent_drop_count != operation_count
-            || (unguarded_concurrent_drop && statements.len() != 1)
-        {
-            return Err(refuse(CONCURRENT));
-        }
-        admitted.concurrent_index_drops = true;
-    }
-    if tenant
-        .into_values()
-        .any(|(enabled, forced)| !(enabled && forced))
-    {
-        return Err(refuse(RLS));
-    }
-    if let Some(decl) = decl {
-        let Some(index) = admitted.concurrent_index.as_ref() else {
-            return Err(refuse(CONCURRENT_DECL_RULE));
-        };
-        if !index.matches_declaration(&decl) {
-            return Err(refuse(CONCURRENT_DECL_RULE));
-        }
-    } else if admitted
-        .concurrent_index
-        .as_ref()
-        .is_some_and(ConcurrentIndex::is_null_predicate)
-    {
-        return Err(refuse(CREATE_CONCURRENT));
-    }
-    Ok(admitted)
 }
 
 #[cfg(test)]
@@ -702,11 +812,11 @@ FROM PUBLIC, runtime_app;", &["runtime_app"]),
     fn admits_zero_trust_rls_timeout_drop_policy_and_multi_role_acl() {
         let contract_sql = "\
 SET LOCAL lock_timeout = '3s';
--- data-migrate:approve MIG105 SEC-20270128: isolate xt policy
+-- data-migrate:approve MIG105 SEC-20270128: isolate application policy
 DROP POLICY IF EXISTS tenant ON public.ledger_accounts;
 CREATE POLICY tenant ON public.ledger_accounts FOR ALL TO PUBLIC USING (true);
 -- data-migrate:approve MIG002 SEC-20270128: revoke truncate from runtime roles
-REVOKE TRUNCATE ON TABLE public.ledger_accounts FROM PUBLIC, money_app, money_xt;
+REVOKE TRUNCATE ON TABLE public.ledger_accounts FROM PUBLIC, app_rw, app_ro;
 ";
         let contract = inspect(
             VersionMode::Strict,
@@ -717,17 +827,17 @@ REVOKE TRUNCATE ON TABLE public.ledger_accounts FROM PUBLIC, money_app, money_xt
         assert_eq!(contract.approvals.len(), 2);
         assert_eq!(contract.approvals[0].code, "MIG105");
         assert_eq!(contract.approvals[1].code, "MIG002");
-        assert!(contract.grant_roles.contains("money_app"));
-        assert!(contract.grant_roles.contains("money_xt"));
+        assert!(contract.grant_roles.contains("app_rw"));
+        assert!(contract.grant_roles.contains("app_ro"));
 
         let expand_sql = "\
 SET LOCAL lock_timeout = '3s';
 -- data-migrate:approve MIG002 SEC-20270128: grant schema usage
-GRANT USAGE ON SCHEMA desk_report, public TO money_app, money_xt;
+GRANT USAGE ON SCHEMA reporting, public TO app_rw, app_ro;
 -- data-migrate:approve MIG002 SEC-20270128: grant table dml
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.ledger_accounts TO money_app, money_xt;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.ledger_accounts TO app_rw, app_ro;
 -- data-migrate:approve MIG002 SEC-20270128: grant sequence usage
-GRANT USAGE, SELECT ON SEQUENCE public.ledger_seq TO money_app, money_xt;
+GRANT USAGE, SELECT ON SEQUENCE public.ledger_seq TO app_rw, app_ro;
 ";
         let expand = inspect(
             VersionMode::Strict,
@@ -736,8 +846,8 @@ GRANT USAGE, SELECT ON SEQUENCE public.ledger_seq TO money_app, money_xt;
         )
         .unwrap();
         assert_eq!(expand.approvals.len(), 3);
-        assert!(expand.grant_roles.contains("money_app"));
-        assert!(expand.grant_roles.contains("money_xt"));
+        assert!(expand.grant_roles.contains("app_rw"));
+        assert!(expand.grant_roles.contains("app_ro"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 struct Entry {
     file: String,
     sha256: String,
-    findings: Vec<Finding>,
+    findings: Vec<BaselineFinding>,
     justification: Option<String>,
     engine_finding: Option<String>,
     #[serde(default)]
@@ -18,18 +18,57 @@ struct Entry {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Finding {
-    line: usize,
-    rule_id: String,
+/// One reviewed finding in the legacy baseline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BaselineFinding {
+    /// One-based source line.
+    pub line: usize,
+    /// Reviewed lint rule.
+    pub rule_id: String,
+}
+
+/// Borrowed metadata for one validated baseline pin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BaselineEntryView<'a> {
+    /// Exact basename.
+    pub file: &'a str,
+    /// Lowercase hex digest.
+    pub sha256: &'a str,
+    /// Reviewed findings in input order.
+    pub findings: &'a [BaselineFinding],
+    /// Review rationale, if supplied.
+    pub justification: Option<&'a str>,
+    /// Engine rule to recheck during verification.
+    pub engine_finding: Option<&'a str>,
+    /// Whether this file requires autocommit.
+    pub autocommit: bool,
+    /// Whether this is an Atlas baseline.
+    pub atlas_baseline: bool,
 }
 
 struct Pin {
+    sha256: String,
+    findings: Vec<BaselineFinding>,
+    justification: Option<String>,
+    atlas_baseline: bool,
     hash: ContentHash,
     autocommit: bool,
     engine_finding: Option<String>,
 }
 
 impl Pin {
+    fn view<'a>(&'a self, file: &'a str) -> BaselineEntryView<'a> {
+        BaselineEntryView {
+            file,
+            sha256: &self.sha256,
+            findings: &self.findings,
+            justification: self.justification.as_deref(),
+            engine_finding: self.engine_finding.as_deref(),
+            autocommit: self.autocommit,
+            atlas_baseline: self.atlas_baseline,
+        }
+    }
+
     fn verify(self, name: &str, file: &mut MigrationFile) -> Result<(), String> {
         if self.hash != file.checksum {
             return Err(format!("legacy lint baseline SHA-256 mismatch for {name}"));
@@ -66,6 +105,22 @@ impl Pin {
 /// Reviewed filename and SHA-256 pins, consumed by a complete directory match.
 pub struct LegacyLintBaseline(BTreeMap<String, Pin>);
 impl LegacyLintBaseline {
+    /// Validate in-memory JSON with the same checks as a file baseline.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_bytes(bytes)
+    }
+    /// Iterate in ascending filename order without consuming pins.
+    pub fn entries(&self) -> impl Iterator<Item = BaselineEntryView<'_>> {
+        self.0.iter().map(|(name, pin)| pin.view(name))
+    }
+    /// Inspect a pin by exact filename.
+    #[must_use]
+    pub fn get(&self, filename: &str) -> Option<BaselineEntryView<'_>> {
+        self.0
+            .get_key_value(filename)
+            .map(|(name, pin)| pin.view(name))
+    }
+
     /// Read and validate a JSON baseline from disk.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|_| "cannot read legacy lint baseline")?;
@@ -112,6 +167,10 @@ impl LegacyLintBaseline {
                 return Err(format!("invalid legacy lint findings for {}", entry.file));
             }
             let pin = Pin {
+                sha256: entry.sha256,
+                findings: entry.findings,
+                justification: entry.justification,
+                atlas_baseline: entry.atlas_baseline,
                 hash,
                 autocommit: entry.autocommit,
                 engine_finding: entry.engine_finding,
