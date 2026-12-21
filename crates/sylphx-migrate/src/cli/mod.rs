@@ -29,7 +29,7 @@ const NOT_BOOTSTRAPPED: u8 = 3;
 
 pub(super) const USAGE: &str = concat!(
     "Usage: sylphx-migrate [--help | -h | --version | -V]\n",
-    "       sylphx-migrate lint --dir <path> [phase and timeout options]\n",
+    "       sylphx-migrate lint --dir <path> [phase and timeout options] [--json]\n",
     "       sylphx-migrate preflight --sql <path> --addr <host:port> --user <role> --database <db> [credential and TLS options]\n",
     "       sylphx-migrate diff --current <sql|empty> --desired <sql> [--dialect postgres|mysql|sqlite] [--json]\n",
     "       sylphx-migrate prove (--dir <migrations> | --current <sql|empty> --desired <sql>)\n",
@@ -59,7 +59,7 @@ pub(super) const USAGE: &str = concat!(
     "           [--tls-ca-cert <path> --tls-server-name <name>] [--io-timeout-ms <ms>]\n",
     "           [--phase expand|contract] [--before <ver>] [--through <ver>]\n",
     "           [--runtime-role <name> ...] [--explicit-runtime-acl] [--strict-migrator-role]\n",
-    "           [--execution-roles-file <path> --allow-execution-role <name> ...] [--source-table <schema.table>]\n",
+    "           [--execution-roles-file <path> --allow-execution-role <name> ...] [--source-table <schema.table>] [--json]\n",
     "reconcile-concurrent-index completes only a proven valid incomplete CREATE; never reruns SQL.\n",
     "import-sha256 requires --source-table <schema.table>; import-data-migrate [--json], import-atlas and import-sqlx accept an optional override.\n",
     "Runtime grants: repeat --runtime-role <name> (plan verifies; apply/reconcile grant unless --explicit-runtime-acl).\n",
@@ -180,16 +180,7 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
             safety.plan(migrations, &[], policy)
         }
         .map_err(planning_error)?;
-        println!(
-            "lint: clean; migrations={} units={} release_phase={}",
-            plan.pending.len(),
-            plan.pending.len(),
-            phase(plan.release_phase)
-        );
-        println!(
-            "versions: {}",
-            versions(plan.pending.iter().map(|file| file.version))
-        );
+        print_lint(&plan, *json);
         return Ok(ExitCode::SUCCESS);
     };
     let (addr, tls, secret) = target.connect_options()?;
@@ -242,11 +233,13 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
         Action::Plan => {
             let result = migrator.plan_release(migrations, &NativeSha256, policy, safety);
             if let Err(error @ LiveMigrateError::NotBootstrapped(plan)) = &result {
-                println!("{error}");
-                print_plan(plan);
+                if !*json {
+                    println!("{error}");
+                }
+                print_plan(plan, false, *json);
                 return Ok(ExitCode::from(NOT_BOOTSTRAPPED));
             }
-            result.map(|plan| print_plan(&plan))
+            result.map(|plan| print_plan(&plan, true, *json))
         }
         Action::Apply => migrator
             .execute_release_checked(migrations, &NativeSha256, policy, safety)
@@ -310,17 +303,89 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
         .map_err(|error| live_error(&error))
 }
 
-fn print_plan(plan: &MigrationPlan) {
-    println!(
-        "already_applied={} pending={} release_phase={}",
-        plan.already_applied.len(),
-        plan.pending.len(),
-        phase(plan.release_phase)
-    );
-    println!(
-        "pending_versions: {}",
-        versions(plan.pending.iter().map(|file| file.version))
-    );
+fn print_lint(plan: &MigrationPlan, json: bool) {
+    if json {
+        let mut root = JsonValue::object();
+        root.insert("action".into(), JsonValue::String("lint".into()));
+        root.insert("clean".into(), JsonValue::Bool(true));
+        root.insert(
+            "migrations".into(),
+            JsonValue::Uint(plan.pending.len() as u64),
+        );
+        root.insert("units".into(), JsonValue::Uint(plan.pending.len() as u64));
+        root.insert(
+            "release_phase".into(),
+            JsonValue::String(phase(plan.release_phase).into()),
+        );
+        root.insert(
+            "versions".into(),
+            JsonValue::Array(
+                plan.pending
+                    .iter()
+                    .map(|file| JsonValue::String(file.version.to_string()))
+                    .collect(),
+            ),
+        );
+        println!("{}", JsonValue::Object(root).to_pretty_string());
+    } else {
+        println!(
+            "lint: clean; migrations={} units={} release_phase={}",
+            plan.pending.len(),
+            plan.pending.len(),
+            phase(plan.release_phase)
+        );
+        println!(
+            "versions: {}",
+            versions(plan.pending.iter().map(|file| file.version))
+        );
+    }
+}
+
+fn print_plan(plan: &MigrationPlan, bootstrapped: bool, json: bool) {
+    if json {
+        let mut root = JsonValue::object();
+        root.insert("action".into(), JsonValue::String("plan".into()));
+        root.insert("bootstrapped".into(), JsonValue::Bool(bootstrapped));
+        root.insert(
+            "already_applied".into(),
+            JsonValue::Uint(plan.already_applied.len() as u64),
+        );
+        root.insert(
+            "already_applied_versions".into(),
+            JsonValue::Array(
+                plan.already_applied
+                    .iter()
+                    .map(|v| JsonValue::String(v.to_string()))
+                    .collect(),
+            ),
+        );
+        root.insert("pending".into(), JsonValue::Uint(plan.pending.len() as u64));
+        root.insert(
+            "pending_versions".into(),
+            JsonValue::Array(
+                plan.pending
+                    .iter()
+                    .map(|file| JsonValue::String(file.version.to_string()))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "release_phase".into(),
+            JsonValue::String(phase(plan.release_phase).into()),
+        );
+        println!("{}", JsonValue::Object(root).to_pretty_string());
+    } else {
+        println!(
+            "already_applied={} pending={} release_phase={}",
+            plan.already_applied.len(),
+            plan.pending.len(),
+            phase(plan.release_phase)
+        );
+        println!(
+            "pending_versions: {}",
+            versions(plan.pending.iter().map(|file| file.version))
+        );
+    }
 }
 
 fn print_import(report: sylphx_migrate::LegacyTakeoverReport) {

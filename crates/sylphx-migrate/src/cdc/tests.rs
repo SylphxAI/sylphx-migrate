@@ -1,5 +1,9 @@
+use super::baseline::compute_scope_fingerprint;
 use super::*;
-use sylphx_pgwire::TruncateOptions;
+use crate::pg_wire::Row;
+use sylphx_pgwire::{
+    OldTupleKind, RelationColumn, ReplicaIdentity, TruncateOptions, TupleColumn, TupleData,
+};
 
 fn sample_rel(identity: ReplicaIdentity) -> CachedRelation {
     CachedRelation {
@@ -222,9 +226,11 @@ fn config_validation_and_prometheus_metrics_format() {
     };
     assert_eq!(stats.lag_bytes(), 512);
     let prom = stats.prometheus_metrics("replica_slot");
-    assert!(prom.contains("datad_cdc_applied_txns_total{slot=\"replica_slot\"} 12"));
-    assert!(prom.contains("datad_cdc_applied_rows_total{slot=\"replica_slot\",op=\"insert\"} 100"));
-    assert!(prom.contains("datad_cdc_lag_bytes{slot=\"replica_slot\"} 512"));
+    assert!(prom.contains("sylphx_migrate_cdc_applied_txns_total{slot=\"replica_slot\"} 12"));
+    assert!(prom.contains(
+        "sylphx_migrate_cdc_applied_rows_total{slot=\"replica_slot\",op=\"insert\"} 100"
+    ));
+    assert!(prom.contains("sylphx_migrate_cdc_lag_bytes{slot=\"replica_slot\"} 512"));
 }
 
 #[test]
@@ -364,4 +370,138 @@ fn truncate_scope_enforces_exclusivity_row_filter_and_options() {
             )
             .is_ok()
     );
+}
+
+#[test]
+fn keyless_full_replica_identity_targets_single_tuple_via_ctid() {
+    let keyless = CachedRelation {
+        namespace: "public".to_owned(),
+        name: "ledger_dups".to_owned(),
+        replica_identity: ReplicaIdentity::Full,
+        columns: vec![
+            RelationColumn {
+                flags: 0,
+                name: "k".to_owned(),
+                type_oid: 23,
+                type_modifier: -1,
+            },
+            RelationColumn {
+                flags: 0,
+                name: "amt".to_owned(),
+                type_oid: 23,
+                type_modifier: -1,
+            },
+        ],
+    };
+    let old = TupleData {
+        columns: vec![
+            TupleColumn::Text(b"1".as_slice()),
+            TupleColumn::Text(b"50".as_slice()),
+        ],
+    };
+    let new = TupleData {
+        columns: vec![
+            TupleColumn::Text(b"1".as_slice()),
+            TupleColumn::Text(b"75".as_slice()),
+        ],
+    };
+    let mut pg_full = keyless.clone();
+    for col in &mut pg_full.columns {
+        col.flags = 1;
+    }
+    let del = build_delete_sql(&keyless, OldTupleKind::Full, &old).unwrap();
+    assert_eq!(
+        del,
+        "DELETE FROM \"public\".\"ledger_dups\" WHERE ctid = (SELECT ctid FROM \"public\".\"ledger_dups\" WHERE \"k\" = '1' AND \"amt\" = '50' LIMIT 1)"
+    );
+    assert_eq!(
+        build_delete_sql(&pg_full, OldTupleKind::Full, &old).unwrap(),
+        del
+    );
+    let upd = build_update_sql(&keyless, Some(&(OldTupleKind::Full, old)), &new).unwrap();
+    assert_eq!(
+        upd,
+        "UPDATE \"public\".\"ledger_dups\" SET \"k\" = '1', \"amt\" = '75' WHERE ctid = (SELECT ctid FROM \"public\".\"ledger_dups\" WHERE \"k\" = '1' AND \"amt\" = '50' LIMIT 1)"
+    );
+}
+
+#[test]
+fn scope_fingerprint_detects_table_filter_skip_rls_and_policy_drift() {
+    let mut cfg = CdcConfig::new("slot_1", "pub_main");
+    cfg.snapshot_publication = true;
+    let r1 = metadata(&[
+        "public",
+        "items",
+        r#"["id","amt"]"#,
+        "(tenant = 1)",
+        "r",
+        r#"{"role":"cdc","rls":false,"policies":[]}"#,
+    ]);
+    let base_fp = compute_scope_fingerprint(&cfg, "cdc", std::slice::from_ref(&r1)).unwrap();
+
+    let r2 = metadata(&[
+        "public",
+        "extra",
+        r#"["id"]"#,
+        "",
+        "r",
+        r#"{"role":"cdc","rls":false,"policies":[]}"#,
+    ]);
+    let expanded_fp = compute_scope_fingerprint(&cfg, "cdc", &[r1.clone(), r2]).unwrap();
+    assert_ne!(base_fp, expanded_fp);
+
+    let mut r_filter = r1.clone();
+    r_filter[3] = Some(b"(tenant = 2)".to_vec());
+    assert_ne!(
+        base_fp,
+        compute_scope_fingerprint(&cfg, "cdc", &[r_filter]).unwrap()
+    );
+
+    let mut r_policy = r1.clone();
+    r_policy[5] = Some(br#"{"role":"cdc","rls":true,"policies":[["p1"]]}"#.to_vec());
+    assert_ne!(
+        base_fp,
+        compute_scope_fingerprint(&cfg, "cdc", &[r_policy]).unwrap()
+    );
+
+    assert_ne!(
+        base_fp,
+        compute_scope_fingerprint(&cfg, "other_role", std::slice::from_ref(&r1)).unwrap()
+    );
+    cfg.skip_rls = true;
+    assert_ne!(
+        base_fp,
+        compute_scope_fingerprint(&cfg, "cdc", &[r1]).unwrap()
+    );
+}
+
+#[test]
+fn snapshot_requires_a_verified_baseline_even_without_applied_transactions() {
+    use watermark::WatermarkState;
+    let source = CdcEndpoint {
+        addr: "127.0.0.1:1".parse().unwrap(),
+        database: "db",
+        role: "reader",
+        transport: crate::LiveTransport::LoopbackTrust,
+        io_timeout: Duration::from_secs(1),
+    };
+    let mut config = CdcConfig::new("slot", "publication");
+    config.snapshot_publication = true;
+    let mut wm = WatermarkState::default();
+    verify_pre_stream_baseline(&source, &config, &wm).unwrap();
+    config.create_slot_if_missing = false;
+    assert!(verify_pre_stream_baseline(&source, &config, &wm).is_err());
+    wm.confirmed_lsn = Lsn::new(1);
+    for mode in [
+        BaselineMode::None,
+        BaselineMode::Incremental,
+        BaselineMode::Snapshot,
+    ] {
+        wm.baseline_mode = mode;
+        assert!(matches!(
+            verify_pre_stream_baseline(&source, &config, &wm),
+            Err(Error::Protocol(_))
+        ));
+    }
+    assert!(BaselineMode::parse(Some("unknown")).is_err());
 }

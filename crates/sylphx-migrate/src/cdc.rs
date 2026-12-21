@@ -1,34 +1,43 @@
-//! Live PostgreSQL-to-`datad` logical replication (`pgoutput` CDC) follower.
+//! Live PostgreSQL logical replication (`pgoutput` CDC) follower.
 //!
 //! Enables zero-downtime read-replica / shadow-write cutover from a PostgreSQL
-//! primary (`wal_level = logical`) into a live `datad` server:
+//! primary (`wal_level = logical`) into a target server:
 //!
 //! 1. Connects over PostgreSQL v3 streaming replication (`replication=database`)
 //!    with TLS 1.3 + SCRAM-SHA-256-PLUS (or explicit loopback trust/SCRAM).
 //! 2. Creates a logical replication slot (`pgoutput`) with an exported snapshot
 //!    when bootstrapping a new replica, streaming initial table contents via
-//!    `COPY ... TO STDOUT` -> `datad` `COPY ... FROM STDIN` inside a single
-//!    atomic `datad` transaction alongside the durable LSN watermark.
+//!    `COPY ... TO STDOUT` -> the target `COPY ... FROM STDIN` inside a single
+//!    atomic target transaction alongside the durable LSN watermark.
 //! 3. Continuously consumes `XLogData` (`pgoutput` v1 `Begin`/`Relation`/
 //!    `Insert`/`Update`/`Delete`/`Truncate`/`Commit`) and `PrimaryKeepalive`
-//!    frames, applying each upstream transaction atomically to `datad`,
+//!    frames, applying each upstream transaction atomically to the target,
 //!    persisting the confirmed `end_lsn` watermark in the same transaction
 //!    (exactly-once resume across disconnects/restarts), and replying with
 //!    `StandbyStatusUpdate` so PostgreSQL advances `confirmed_flush_lsn`.
 
+mod baseline;
 mod snapshot;
+mod sql;
 mod stream;
 mod truncate;
+mod types;
 mod watermark;
-use watermark::{bind_source, ensure_watermark_table, read_watermark, upsert_watermark};
 mod webhook;
+
+use baseline::verify_pre_stream_baseline;
+use sql::{
+    TableName, build_delete_sql, build_insert_sql, build_update_sql, check_apply_tag,
+    is_safe_slot_ident, quote_ident, quote_literal, relation_fqname, text_field, validate_system,
+};
 pub use stream::{Change, ChangeSink, ChangeStream, CheckpointSink, Transaction};
 pub use truncate::TruncateScope;
+pub use types::{CachedRelation, CdcConfig, CdcEndpoint, CdcStats, CdcStep};
+use watermark::{BaselineMode, ensure_watermark_table, inspect_watermark_state, upsert_watermark};
 pub use webhook::webhook_sink;
 
 use std::{
     collections::{BTreeSet, HashMap},
-    net::SocketAddr,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
@@ -37,210 +46,16 @@ use snapshot::perform_consistent_snapshot;
 #[cfg(test)]
 use snapshot::{build_publication_tables_query, order_tables_by_fk_dependencies, snapshot_plans};
 use sylphx_pgwire::{
-    LogicalMessage, Lsn, OldTupleKind, RelationColumn, ReplicaIdentity, StandbyMessage,
-    TupleColumn, TupleData, TxStatus, WalStreamMessage, pg_epoch_micros,
+    LogicalMessage, Lsn, StandbyMessage, TxStatus, WalStreamMessage, pg_epoch_micros,
 };
 #[cfg(test)]
 use truncate::build_snapshot_truncate_sql;
 use truncate::{build_truncate_sql, verify_target_truncate_triggers};
 
 use crate::{
-    LiveMigrateError as Error, LiveTransport,
-    pg_wire::{Connection, CopyBothFrame, Row},
+    LiveMigrateError as Error,
+    pg_wire::{Connection, CopyBothFrame},
 };
-
-/// Connection target for either the upstream PostgreSQL primary or downstream `datad` replica.
-pub struct CdcEndpoint<'a> {
-    /// TCP socket address.
-    pub addr: SocketAddr,
-    /// Login role (must have `REPLICATION` privilege on the upstream PostgreSQL server).
-    pub role: &'a str,
-    /// Target database name.
-    pub database: &'a str,
-    /// Wire transport and authentication policy.
-    pub transport: LiveTransport<'a>,
-    /// Per-read/write socket timeout (also controls poll cadence during idle streaming).
-    pub io_timeout: Duration,
-}
-
-/// Configuration for [`PgLogicalFollower`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CdcConfig {
-    /// Logical replication slot name on upstream PostgreSQL (`[a-z0-9_]+`).
-    pub slot_name: String,
-    /// Publication name on upstream PostgreSQL (`CREATE PUBLICATION ...`).
-    pub publication_name: String,
-    /// Create the logical replication slot if it does not yet exist.
-    pub create_slot_if_missing: bool,
-    /// Optional published `(schema, table)` pairs to snapshot consistently via `SET TRANSACTION SNAPSHOT`
-    /// and streaming `COPY` when creating a fresh replication slot.
-    /// Explicit tables must belong to the publication. Row-filtered tables are
-    /// insert-only during bootstrap; use an empty replica for the published rows.
-    pub snapshot_tables: Vec<(String, String)>,
-    /// Automatically discover and snapshot all tables in `publication_name` via
-    /// `pg_catalog.pg_publication_tables` inside the exported slot snapshot.
-    pub snapshot_publication: bool,
-    /// When `snapshot_publication` is enabled, skip tables with row-level security enabled
-    /// (`pg_class.relrowsecurity`) so non-superuser shadow roles never fail on RLS policies.
-    pub skip_rls: bool,
-    /// Explicit table, sequence, and trigger authorization for snapshot resets
-    /// and incremental `pgoutput` `Truncate` replay. Fail-closed by default.
-    pub truncate_scope: TruncateScope,
-    /// Durable watermark table name inside `public` schema on `datad` (default: `_data_cdc_watermarks`).
-    /// Existing watermarks must be bound to the same system, timeline and database.
-    pub watermark_table: String,
-    /// Periodic `StandbyStatusUpdate` heartbeat interval.
-    pub status_interval: Duration,
-    /// Maximum retained SQL bytes per transaction. On overflow, stop reading
-    /// without acknowledging; reconnect with a larger budget to replay.
-    pub max_pending_sql_bytes: usize,
-}
-
-impl CdcConfig {
-    /// Creates a standard configuration for `slot_name` and `publication_name`.
-    #[must_use]
-    pub fn new(slot_name: impl Into<String>, publication_name: impl Into<String>) -> Self {
-        Self {
-            slot_name: slot_name.into(),
-            publication_name: publication_name.into(),
-            create_slot_if_missing: true,
-            snapshot_tables: Vec::new(),
-            snapshot_publication: false,
-            skip_rls: false,
-            truncate_scope: TruncateScope::default(),
-            watermark_table: "_data_cdc_watermarks".to_owned(),
-            status_interval: Duration::from_secs(5),
-            max_pending_sql_bytes: 64 * 1024 * 1024,
-        }
-    }
-
-    fn validate(&self) -> Result<(), Error> {
-        if !is_safe_slot_ident(&self.slot_name) {
-            return Err(Error::Configuration(
-                "CDC slot_name must be non-empty ASCII [a-z0-9_]",
-            ));
-        }
-        if self.publication_name.is_empty() || self.publication_name.contains('\0') {
-            return Err(Error::Configuration("CDC publication_name must be valid"));
-        }
-        if !is_safe_slot_ident(&self.watermark_table) {
-            return Err(Error::Configuration(
-                "CDC watermark_table must be non-empty ASCII [a-z0-9_]",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Point-in-time replication telemetry for [`PgLogicalFollower`].
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CdcStats {
-    /// Total upstream transactions atomically applied to `datad`.
-    pub applied_txns: u64,
-    /// Total `INSERT` operations applied.
-    pub applied_inserts: u64,
-    /// Total `UPDATE` operations applied.
-    pub applied_updates: u64,
-    /// Total `DELETE` operations applied.
-    pub applied_deletes: u64,
-    /// Total `TRUNCATE` statements applied.
-    pub applied_truncates: u64,
-    /// Total rows loaded during consistent initial snapshot `COPY`.
-    pub snapshot_rows: u64,
-    /// Highest upstream LSN durably committed to `datad` and acknowledged to PostgreSQL.
-    pub confirmed_flush_lsn: Lsn,
-    /// Last durable position successfully sent on this connection, not the
-    /// upstream WAL head or an uncommitted transaction's final LSN.
-    pub last_feedback_lsn: Option<Lsn>,
-    /// Highest upstream WAL end LSN observed from `XLogData` or `PrimaryKeepalive`.
-    pub upstream_wal_end_lsn: Lsn,
-}
-
-impl CdcStats {
-    /// Returns byte lag between upstream WAL end and confirmed applied LSN.
-    #[must_use]
-    pub const fn lag_bytes(&self) -> u64 {
-        self.upstream_wal_end_lsn
-            .get()
-            .saturating_sub(self.confirmed_flush_lsn.get())
-    }
-
-    /// Renders Prometheus text exposition metrics for observability scraping.
-    #[must_use]
-    pub fn prometheus_metrics(&self, slot: &str) -> String {
-        let escaped = slot.replace('\\', "\\\\").replace('"', "\\\"");
-        format!(
-            concat!(
-                "# TYPE datad_cdc_applied_txns_total counter\n",
-                "datad_cdc_applied_txns_total{{slot=\"{s}\"}} {txns}\n",
-                "# TYPE datad_cdc_applied_rows_total counter\n",
-                "datad_cdc_applied_rows_total{{slot=\"{s}\",op=\"insert\"}} {ins}\n",
-                "datad_cdc_applied_rows_total{{slot=\"{s}\",op=\"update\"}} {upd}\n",
-                "datad_cdc_applied_rows_total{{slot=\"{s}\",op=\"delete\"}} {del}\n",
-                "datad_cdc_applied_rows_total{{slot=\"{s}\",op=\"truncate\"}} {trn}\n",
-                "# TYPE datad_cdc_snapshot_rows_total counter\n",
-                "datad_cdc_snapshot_rows_total{{slot=\"{s}\"}} {snap}\n",
-                "# TYPE datad_cdc_confirmed_lsn gauge\n",
-                "datad_cdc_confirmed_lsn{{slot=\"{s}\"}} {conf}\n",
-                "# TYPE datad_cdc_upstream_lsn gauge\n",
-                "datad_cdc_upstream_lsn{{slot=\"{s}\"}} {up}\n",
-                "# TYPE datad_cdc_lag_bytes gauge\n",
-                "datad_cdc_lag_bytes{{slot=\"{s}\"}} {lag}\n",
-            ),
-            s = escaped,
-            txns = self.applied_txns,
-            ins = self.applied_inserts,
-            upd = self.applied_updates,
-            del = self.applied_deletes,
-            trn = self.applied_truncates,
-            snap = self.snapshot_rows,
-            conf = self.confirmed_flush_lsn.get(),
-            up = self.upstream_wal_end_lsn.get(),
-            lag = self.lag_bytes(),
-        )
-    }
-}
-
-/// Outcome of a single [`PgLogicalFollower::step`] poll.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CdcStep {
-    /// One upstream transaction committed atomically to `datad`.
-    AppliedTxn {
-        /// Confirmed end LSN of the committed transaction.
-        end_lsn: Lsn,
-        /// Number of DML/TRUNCATE statements applied in the transaction.
-        statements: usize,
-    },
-    /// Upstream transaction already covered by the durable watermark was skipped idempotently.
-    SkippedDuplicateTxn {
-        /// End LSN of the already-applied transaction.
-        end_lsn: Lsn,
-    },
-    /// Processed a non-commit replication message (`Begin`, `Relation`, `Insert`, `Update`, etc.).
-    BufferedChange,
-    /// Received an upstream `PrimaryKeepalive` (and replied if requested).
-    Keepalive {
-        /// Current upstream WAL end LSN.
-        wal_end: Lsn,
-    },
-    /// Socket read timed out with no new WAL data (heartbeat sent if due).
-    IdleTimeout,
-    /// Upstream cleanly terminated the `CopyBoth` replication stream.
-    StreamEnded,
-}
-
-#[derive(Clone, Debug)]
-/// Relation descriptor in effect when a row was decoded.
-pub struct CachedRelation {
-    /// Source schema.
-    pub namespace: String,
-    /// Source table.
-    pub name: String,
-    /// Replica identity mode.
-    pub replica_identity: ReplicaIdentity,
-    /// Columns in tuple order.
-    pub columns: Vec<RelationColumn>,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingBoundary {
@@ -297,13 +112,15 @@ impl PendingTxn {
     }
 }
 
-/// Live PostgreSQL logical replication (`pgoutput` v1) consumer writing into `datad`.
+/// Live PostgreSQL logical replication (`pgoutput` v1) consumer writing into the target.
 pub struct PgLogicalFollower<'a> {
     repl: Connection<'a>,
     target: Connection<'a>,
     config: CdcConfig,
     source_identity: String,
     filtered_tables: BTreeSet<TableName>,
+    baseline_mode: BaselineMode,
+    baseline_tables: Option<BTreeSet<TableName>>,
     relations: HashMap<u32, CachedRelation>,
     pending: PendingTxn,
     stats: CdcStats,
@@ -313,7 +130,7 @@ pub struct PgLogicalFollower<'a> {
 }
 
 impl<'a> PgLogicalFollower<'a> {
-    /// Connects to upstream PostgreSQL and downstream `datad`, ensures the durable
+    /// Connects to upstream PostgreSQL and the downstream, ensures the durable
     /// watermark table and logical replication slot exist (running a consistent
     /// streaming `COPY` initial snapshot when creating a fresh slot), and starts
     /// `START_REPLICATION SLOT ... LOGICAL ... (proto_version '1', ...)`.
@@ -332,8 +149,8 @@ impl<'a> PgLogicalFollower<'a> {
             target.io_timeout,
         )?;
         ensure_watermark_table(&mut dst, &config.watermark_table)?;
-        let (mut confirmed_lsn, applied_txns) =
-            read_watermark(&mut dst, &config.watermark_table, &config.slot_name)?;
+        let (pre_lsn, _) =
+            watermark::read_watermark(&mut dst, &config.watermark_table, &config.slot_name)?;
 
         let mut repl = Connection::connect_replication(
             source.addr,
@@ -343,11 +160,19 @@ impl<'a> PgLogicalFollower<'a> {
             source.io_timeout,
         )?;
         let sys = repl.query("IDENTIFY_SYSTEM", TxStatus::Idle)?;
-        let identity = validate_system(&sys.rows, confirmed_lsn, source.database)?;
-        let mut filtered_tables = bind_source(&mut dst, &config, &identity, confirmed_lsn)?;
+        let identity = validate_system(&sys.rows, pre_lsn, source.database)?;
+        let wm = inspect_watermark_state(&mut dst, &config, &identity)?;
+        verify_pre_stream_baseline(source, &config, &wm)?;
+
+        let mut confirmed_lsn = wm.confirmed_lsn;
+        let applied_txns = wm.applied_txns;
+        let mut baseline_mode = wm.baseline_mode;
+        let mut baseline_tables = wm.baseline_tables;
+        let mut filtered_tables = wm.filtered_tables;
         filtered_tables.extend(config.truncate_scope.filtered_tables.iter().cloned());
 
         let mut snapshot_rows = 0u64;
+        let wants_snapshot = config.snapshot_publication || !config.snapshot_tables.is_empty();
         if config.create_slot_if_missing && confirmed_lsn == Lsn::ZERO {
             let create_sql = format!(
                 "CREATE_REPLICATION_SLOT {} LOGICAL pgoutput EXPORT_SNAPSHOT",
@@ -361,10 +186,7 @@ impl<'a> PgLogicalFollower<'a> {
                 Err(Error::Database(db)) if db.sqlstate() == "42710" => None,
                 Err(err) => return Err(err),
             };
-            if slot_res.is_none()
-                && confirmed_lsn == Lsn::ZERO
-                && (config.snapshot_publication || !config.snapshot_tables.is_empty())
-            {
+            if slot_res.is_none() && confirmed_lsn == Lsn::ZERO && wants_snapshot {
                 return Err(Error::Protocol(
                     "replication slot already exists while target watermark is 0/0; automatic DROP_REPLICATION_SLOT is disabled",
                 ));
@@ -387,20 +209,23 @@ impl<'a> PgLogicalFollower<'a> {
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .map(str::to_owned);
 
-                if !config.snapshot_tables.is_empty() || config.snapshot_publication {
+                if wants_snapshot {
                     let snap = snapshot_name.ok_or(Error::Protocol(
                         "CREATE_REPLICATION_SLOT did not export a snapshot",
                     ))?;
-                    let (rows, discovered_filtered) = perform_consistent_snapshot(
+                    let (rows, discovered_filtered, snap_tables) = perform_consistent_snapshot(
                         source,
                         &mut dst,
                         &snap,
                         &config,
+                        &identity,
                         &filtered_tables,
                         consistent_point,
                     )?;
                     snapshot_rows = rows;
                     filtered_tables = discovered_filtered;
+                    baseline_mode = BaselineMode::Snapshot;
+                    baseline_tables = Some(snap_tables);
                     confirmed_lsn = consistent_point;
                 } else if confirmed_lsn == Lsn::ZERO {
                     upsert_watermark(
@@ -409,11 +234,17 @@ impl<'a> PgLogicalFollower<'a> {
                         &config.slot_name,
                         consistent_point,
                         applied_txns,
+                        &identity,
+                        BaselineMode::Incremental,
                         TxStatus::Idle,
                     )?;
+                    baseline_mode = BaselineMode::Incremental;
                     confirmed_lsn = consistent_point;
                 }
             }
+        }
+        if baseline_mode == BaselineMode::None && !wants_snapshot {
+            baseline_mode = BaselineMode::Incremental;
         }
 
         start_stream(&mut repl, &config, confirmed_lsn)?;
@@ -432,6 +263,8 @@ impl<'a> PgLogicalFollower<'a> {
             config,
             source_identity: identity,
             filtered_tables,
+            baseline_mode,
+            baseline_tables,
             relations: HashMap::new(),
             pending: PendingTxn::default(),
             stats,
@@ -631,6 +464,18 @@ impl<'a> PgLogicalFollower<'a> {
                 columns,
                 ..
             } => {
+                if let Some(allowed) = &self.baseline_tables {
+                    let ns = if namespace.is_empty() {
+                        "pg_catalog".to_owned()
+                    } else {
+                        namespace.clone()
+                    };
+                    if !allowed.contains(&(ns, name.clone())) {
+                        return Err(Error::Protocol(
+                            "CDC stream received table outside verified snapshot baseline;                              rebootstrap on a dedicated slot",
+                        ));
+                    }
+                }
                 self.relations.insert(
                     relation_id,
                     CachedRelation {
@@ -788,6 +633,8 @@ impl<'a> PgLogicalFollower<'a> {
                 &self.config.slot_name,
                 end_lsn,
                 applied_txns,
+                &self.source_identity,
+                self.baseline_mode,
                 TxStatus::InTransaction,
             )?;
             Ok(())
@@ -834,202 +681,6 @@ fn feedback(repl: &mut Connection, lsn: Lsn, reply_requested: bool) -> Result<()
         reply_requested,
     };
     repl.send_copy_data(&msg.encode())
-}
-
-fn text_field(row: &Row, index: usize) -> Result<&str, Error> {
-    row.get(index)
-        .and_then(Option::as_deref)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .filter(|s| !s.is_empty())
-        .ok_or(Error::Protocol("missing or invalid CDC metadata"))
-}
-
-fn validate_system(rows: &[Row], confirmed: Lsn, database: &str) -> Result<String, Error> {
-    let [row] = rows else {
-        return Err(Error::Protocol("expected one IDENTIFY_SYSTEM row"));
-    };
-    let system = text_field(row, 0)?
-        .parse::<std::num::NonZeroU64>()
-        .map_err(|_| Error::Protocol("invalid systemid"))?;
-    let timeline = text_field(row, 1)?
-        .parse::<std::num::NonZeroU32>()
-        .map_err(|_| Error::Protocol("invalid timeline"))?;
-    let position = text_field(row, 2)?
-        .parse::<Lsn>()
-        .map_err(|_| Error::Protocol("invalid xlogpos"))?;
-    if position == Lsn::ZERO || position < confirmed || text_field(row, 3)? != database {
-        return Err(Error::Protocol(
-            "wrong database or upstream WAL behind CDC watermark",
-        ));
-    }
-    Ok(format!("{system}:{timeline}:{database}"))
-}
-
-fn check_apply_tag(sql: &str, tag: &str) -> Result<(), Error> {
-    match (sql.split_ascii_whitespace().next(), tag) {
-        (Some("UPDATE"), "UPDATE 1")
-        | (Some("DELETE"), "DELETE 1")
-        | (Some("INSERT"), "INSERT 0 1")
-        | (Some("TRUNCATE"), "TRUNCATE TABLE") => Ok(()),
-        _ => Err(Error::Protocol(
-            "unexpected CDC completion or affected row count",
-        )),
-    }
-}
-
-type TableName = (String, String);
-
-fn is_safe_slot_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 63
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-fn quote_literal(val: &str) -> String {
-    format!("'{}'", val.replace('\'', "''"))
-}
-
-fn relation_fqname(rel: &CachedRelation) -> String {
-    let ns = if rel.namespace.is_empty() {
-        "pg_catalog"
-    } else {
-        rel.namespace.as_str()
-    };
-    format!("{}.{}", quote_ident(ns), quote_ident(&rel.name))
-}
-
-fn format_tuple_value(col: &TupleColumn<&[u8]>) -> Result<Option<String>, Error> {
-    match col {
-        TupleColumn::Null => Ok(Some("NULL".to_owned())),
-        TupleColumn::UnchangedToast => Ok(None),
-        TupleColumn::Text(bytes) => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| Error::Protocol("non-UTF-8 text column in pgoutput tuple"))?;
-            Ok(Some(quote_literal(text)))
-        }
-        TupleColumn::Binary(_) => Err(Error::Protocol(
-            "binary pgoutput tuples require proto text mode",
-        )),
-    }
-}
-
-fn build_insert_sql(rel: &CachedRelation, tuple: &TupleData<&[u8]>) -> Result<String, Error> {
-    if rel.columns.len() != tuple.columns.len() {
-        return Err(Error::Protocol(
-            "pgoutput Insert tuple column count mismatch",
-        ));
-    }
-    let mut cols = Vec::with_capacity(rel.columns.len());
-    let mut vals = Vec::with_capacity(tuple.columns.len());
-    for (meta, val) in rel.columns.iter().zip(&tuple.columns) {
-        cols.push(quote_ident(&meta.name));
-        let rendered = format_tuple_value(val)?.ok_or(Error::Protocol(
-            "unexpected unchanged TOAST marker in pgoutput Insert",
-        ))?;
-        vals.push(rendered);
-    }
-    Ok(format!(
-        "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE VALUES ({})",
-        relation_fqname(rel),
-        cols.join(", "),
-        vals.join(", "),
-    ))
-}
-
-fn build_where_predicates(
-    rel: &CachedRelation,
-    kind: OldTupleKind,
-    tuple: &TupleData<&[u8]>,
-) -> Result<String, Error> {
-    if rel.columns.len() != tuple.columns.len() {
-        return Err(Error::Protocol(
-            "pgoutput predicate tuple column count mismatch",
-        ));
-    }
-    let mut preds = Vec::new();
-    for (meta, val) in rel.columns.iter().zip(&tuple.columns) {
-        if kind == OldTupleKind::Key && !meta.is_key() {
-            continue;
-        }
-        let col_ident = quote_ident(&meta.name);
-        match val {
-            TupleColumn::Null => preds.push(format!("{col_ident} IS NULL")),
-            TupleColumn::UnchangedToast => {}
-            TupleColumn::Text(bytes) => {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|_| Error::Protocol("non-UTF-8 predicate column in pgoutput"))?;
-                preds.push(format!("{col_ident} = {}", quote_literal(text)));
-            }
-            TupleColumn::Binary(_) => {
-                return Err(Error::Protocol(
-                    "binary pgoutput tuples require proto text mode",
-                ));
-            }
-        }
-    }
-    if preds.is_empty() {
-        return Err(Error::Protocol(
-            "cannot build UPDATE/DELETE WHERE predicate without replica identity columns",
-        ));
-    }
-    Ok(preds.join(" AND "))
-}
-
-fn build_update_sql(
-    rel: &CachedRelation,
-    old_tuple: Option<&(OldTupleKind, TupleData<&[u8]>)>,
-    new_tuple: &TupleData<&[u8]>,
-) -> Result<String, Error> {
-    if rel.columns.len() != new_tuple.columns.len() {
-        return Err(Error::Protocol(
-            "pgoutput Update tuple column count mismatch",
-        ));
-    }
-    let mut sets = Vec::with_capacity(rel.columns.len());
-    for (meta, val) in rel.columns.iter().zip(&new_tuple.columns) {
-        if let Some(rendered) = format_tuple_value(val)? {
-            sets.push(format!("{} = {rendered}", quote_ident(&meta.name)));
-        }
-    }
-    if sets.is_empty() {
-        return Err(Error::Protocol(
-            "pgoutput Update contained no writable columns",
-        ));
-    }
-    let where_clause = match old_tuple {
-        Some((kind, old)) => build_where_predicates(rel, *kind, old)?,
-        None => {
-            let kind = match rel.replica_identity {
-                ReplicaIdentity::Full => OldTupleKind::Full,
-                ReplicaIdentity::Default | ReplicaIdentity::Index | ReplicaIdentity::Nothing => {
-                    OldTupleKind::Key
-                }
-            };
-            build_where_predicates(rel, kind, new_tuple)?
-        }
-    };
-    Ok(format!(
-        "UPDATE {} SET {} WHERE {where_clause}",
-        relation_fqname(rel),
-        sets.join(", "),
-    ))
-}
-
-fn build_delete_sql(
-    rel: &CachedRelation,
-    kind: OldTupleKind,
-    old_tuple: &TupleData<&[u8]>,
-) -> Result<String, Error> {
-    let where_clause = build_where_predicates(rel, kind, old_tuple)?;
-    Ok(format!(
-        "DELETE FROM {} WHERE {where_clause}",
-        relation_fqname(rel),
-    ))
 }
 
 #[cfg(test)]

@@ -20,6 +20,29 @@ pub(crate) fn decode_oid(bytes: &[u8]) -> Result<u32, Error> {
 }
 
 impl ConcurrentIndex {
+    /// Returns true if PostgreSQL reports an active `CREATE INDEX` / `REINDEX`
+    /// builder on `table_oid` in the current database.
+    pub(crate) fn has_active_build(
+        &self,
+        conn: &mut Connection<'_>,
+        table_oid: u32,
+    ) -> Result<bool, Error> {
+        if conn.detect_flavor(Idle)? != EngineFlavor::StockPostgres {
+            return Ok(false);
+        }
+        let active = conn.query(
+            &format!(
+                "SELECT count(*) FROM pg_catalog.pg_stat_progress_create_index \
+                 WHERE datname = pg_catalog.current_database() AND relid = {table_oid}"
+            ),
+            Idle,
+        )?;
+        Ok(matches!(
+            active.rows.as_slice(),
+            [row] if active.tag == "SELECT 1" && matches!(row.as_slice(), [Some(cnt)] if cnt != b"0")
+        ))
+    }
+
     /// Inspects catalog & progress state after a `CREATE INDEX CONCURRENTLY`
     /// failure to prove whether the index was never created, left as an invalid
     /// shell on this exact target table, or is valid/actively building.
@@ -28,20 +51,8 @@ impl ConcurrentIndex {
         conn: &mut Connection<'_>,
         table_oid: u32,
     ) -> Result<AbortedIndexState, Error> {
-        let flavor = conn.detect_flavor(Idle)?;
-        if flavor == EngineFlavor::StockPostgres {
-            let active = conn.query(
-                &format!(
-                    "SELECT count(*) FROM pg_catalog.pg_stat_progress_create_index WHERE relid = {table_oid}"
-                ),
-                Idle,
-            )?;
-            if let [row] = active.rows.as_slice()
-                && let [Some(cnt)] = row.as_slice()
-                && cnt != b"0"
-            {
-                return Ok(AbortedIndexState::PresentOrActive);
-            }
+        if self.has_active_build(conn, table_oid)? {
+            return Ok(AbortedIndexState::PresentOrActive);
         }
         let result = conn.query(
             &format!(

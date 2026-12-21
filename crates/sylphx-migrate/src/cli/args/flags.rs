@@ -34,7 +34,10 @@ impl Action {
             "--json" => {
                 self == ImportDataMigrate
                     || schema
-                    || matches!(self, McpTools | Audit | ImportDrizzle | ImportPrisma)
+                    || matches!(
+                        self,
+                        McpTools | Lint | Plan | Audit | ImportDrizzle | ImportPrisma
+                    )
             }
             "--sql" => matches!(self, Preflight | Audit),
             "--addr" | "--user" | "--database" | "--password-file" | "--password-env"

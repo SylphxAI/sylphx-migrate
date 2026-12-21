@@ -374,19 +374,31 @@ impl ConcurrentIndex {
         &self,
         conn: &mut Connection<'_>,
         table_oid: u32,
+        exec_role: Option<&str>,
     ) -> Result<(), Error> {
         // Hold a table lock compatible with reads/writes, but not competing
         // concurrent index work or relation replacement, through ledger COMMIT.
         // As for the rest of the migrator, no outside schema writer may bypass
         // the writer claim during apply or reconciliation.
-        conn.command(
+        if let Some(exec_role) = exec_role {
+            conn.command(
+                &format!(r#"SET LOCAL ROLE "{exec_role}""#),
+                InTransaction,
+                "SET",
+            )?;
+        }
+        let lock_res = conn.command(
             &format!(
                 "LOCK TABLE ONLY {} IN SHARE UPDATE EXCLUSIVE MODE",
                 self.qualified_table()
             ),
             InTransaction,
             "LOCK TABLE",
-        )?;
+        );
+        if exec_role.is_some() && conn.status() == Some(InTransaction) {
+            conn.command("RESET ROLE", InTransaction, "RESET")?;
+        }
+        lock_res?;
         let flavor = conn.detect_flavor(InTransaction)?;
         if flavor == EngineFlavor::StockPostgres {
             conn.command("SET LOCAL quote_all_identifiers = on", InTransaction, "SET")?;

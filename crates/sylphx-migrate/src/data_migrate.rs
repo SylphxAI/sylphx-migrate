@@ -162,7 +162,7 @@ fn verify(
                 let index = admitted
                     .concurrent_index
                     .ok_or(Error::InvalidLedger("unexpected index intent evidence"))?;
-                index.verify_valid(conn, oid)?;
+                index.verify_valid(conn, oid, None)?;
             }
             if row.origin != HistoryOrigin::Native
                 || entry

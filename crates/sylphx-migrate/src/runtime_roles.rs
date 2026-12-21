@@ -13,6 +13,7 @@ use crate::{
 };
 
 const STRICT_MIGRATOR_MSG: &str = "migrator connection must use a dedicated non-superuser login without database or non-public CREATE privileges";
+const READ_ONLY_MIGRATOR_MSG: &str = "migrator connection is read-only (default_transaction_read_only = on or server is in recovery)";
 
 fn validate_role_name(name: &str) -> Result<(), Error> {
     if !(2..=63).contains(&name.len())
@@ -121,7 +122,8 @@ pub(crate) fn verify_strict_migrator_session(
     let result = conn.query(
         &format!(
             "SELECT NOT pg_catalog.pg_is_in_recovery()
-                AND current_user = session_user
+                AND pg_catalog.current_setting('default_transaction_read_only') <> 'on',
+                current_user = session_user
                 AND NOT r.rolsuper AND NOT r.rolbypassrls
                 AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication
                 AND NOT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'CREATE')
@@ -136,9 +138,15 @@ pub(crate) fn verify_strict_migrator_session(
         state,
     )?;
     if result.tag == "SELECT 1"
-        && matches!(result.rows.as_slice(), [row] if matches!(row.as_slice(), [Some(flag)] if flag == b"t"))
+        && let [row] = result.rows.as_slice()
     {
-        Ok(())
+        match row.as_slice() {
+            [Some(writable), Some(strict_ok)] if writable == b"t" && strict_ok == b"t" => Ok(()),
+            [Some(writable), _] if writable != b"t" => {
+                Err(Error::RuntimeRoles(READ_ONLY_MIGRATOR_MSG))
+            }
+            _ => Err(Error::RuntimeRoles(STRICT_MIGRATOR_MSG)),
+        }
     } else {
         Err(Error::RuntimeRoles(STRICT_MIGRATOR_MSG))
     }

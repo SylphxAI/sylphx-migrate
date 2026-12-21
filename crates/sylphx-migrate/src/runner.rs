@@ -1,7 +1,10 @@
-use std::{net::SocketAddr, num::NonZeroU64, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, num::NonZeroU64, time::Duration};
 
 use sylphx_pgwire::TxStatus::{Idle, InTransaction};
 
+use crate::runner_self_heal::{
+    cleanup_aborted_concurrent_index, heal_aborted_concurrent_index_intent,
+};
 use crate::{
     ContentHasher, ExecutionMode, ExecutionPolicy, ExecutionUnit, HistoryOrigin,
     LiveMigrateError as Error, LiveTransport, MigrationFile, MigrationPlan, ReleasePhase,
@@ -30,9 +33,9 @@ use crate::{
 /// operational decision that no live application still depends on the old schema.
 ///
 /// A persistent singleton claim in the reserved `_sylphx_migrate` schema spans
-/// every commit, including concurrent DDL. Neither a process exit nor a server
-/// restart expires it. Drop attempts release on a synchronized session; when
-/// the outcome is unknown, it intentionally leaves the claim in place. For
+/// every commit, including concurrent DDL. On PostgreSQL a replacement session can reclaim it
+/// only under the advisory lock with a proven dead backend and no active
+/// index build. Unattributed claims remain fenced. For manual
 /// recovery, fence the previous writer, verify its backend is gone, and
 /// reconcile schema and history against the attempted release before an
 /// operator alters a claim or incomplete record. Never clear either blindly.
@@ -265,6 +268,7 @@ impl<'a> LiveMigrator<'a> {
             safety,
             &self.runtime_roles,
             self.explicit_runtime_acl,
+            &self.execution_roles,
         );
         writer.finish(result)
     }
@@ -322,6 +326,7 @@ fn reconcile_index(
     safety: &ReleaseSafety,
     roles: &RuntimeRoles,
     explicit_runtime_acl: bool,
+    execution_roles: &ExecutionRoles,
 ) -> Result<NonZeroU64, Error> {
     let mut history = read_history_if_exists(&mut writer.connection, Idle)?;
     let mut dirty = history
@@ -358,6 +363,10 @@ fn reconcile_index(
     };
     verify_checksum(file.version, revision.checksum, file.checksum)
         .map_err(crate::PlanningError::from)?;
+    let exec_role = execution_roles.role_for(file.version);
+    if exec_role.is_some() {
+        execution_roles.verify_pending(&mut writer.connection, Idle, std::slice::from_ref(file))?;
+    }
     let imported = sha256_lineage(&history);
     roles.verify_takeover_source(&mut writer.connection, Idle, imported)?;
     install_timeouts(
@@ -375,11 +384,14 @@ fn reconcile_index(
         roles,
         explicit_runtime_acl,
         imported,
-    )?;
+        exec_role,
+    )
+    .map_err(|e| e.with_version(file.version))?;
     Ok(file.version)
 }
 
-fn finish_index_transaction(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_index_transaction(
     writer: &mut Writer<'_>,
     file: &MigrationFile,
     index: &ConcurrentIndex,
@@ -387,8 +399,9 @@ fn finish_index_transaction(
     roles: &RuntimeRoles,
     explicit_runtime_acl: bool,
     imported: bool,
+    exec_role: Option<&str>,
 ) -> Result<(), Error> {
-    index.verify_valid(&mut writer.connection, table_oid)?;
+    index.verify_valid(&mut writer.connection, table_oid, exec_role)?;
     roles.sync_with_mode(&mut writer.connection, imported, explicit_runtime_acl)?;
     writer.complete_revision(file, InTransaction)?;
     writer.connection.command("COMMIT", Idle, "COMMIT")
@@ -412,8 +425,6 @@ fn verify_files(files: &[MigrationFile], hasher: &dyn ContentHasher) -> Result<(
     Ok(())
 }
 
-mod recovery;
-use recovery::{cleanup_aborted_concurrent_index, heal_aborted_absent_index_intent};
 fn reject_shadow(
     conn: &mut Connection<'_>,
     file: &MigrationFile,

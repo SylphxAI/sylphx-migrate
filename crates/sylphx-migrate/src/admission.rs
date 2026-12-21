@@ -150,11 +150,29 @@ pub(crate) fn table_key(name: &[String]) -> &[String] {
 pub(crate) struct FileAdmission {
     pub(crate) approvals: Vec<StatementApproval>,
     pub(crate) grant_roles: BTreeSet<String>,
+    pub(crate) policy_roles: BTreeSet<String>,
     pub(crate) concurrent_index: Option<ConcurrentIndex>,
     pub(crate) concurrent_index_drops: bool,
     // One entry per unqualified nonconcurrent index. The fixed search path
     // implicitly checks pg_catalog first, so prove there is no shadow at apply.
     pub(crate) catalog_checks: BTreeMap<usize, String>,
+}
+
+fn collect_policy_role(
+    target: &mut BTreeSet<String>,
+    principal: &Principal,
+) -> Result<(), &'static str> {
+    let name = match principal {
+        Principal::Special(_) => return Ok(()),
+        // PostgreSQL treats quoted lowercase "public" as PUBLIC too.
+        Principal::Role(name) if name == "public" => return Ok(()),
+        Principal::Role(name) => name,
+    };
+    if name.is_empty() || name.len() > 63 || !name.is_ascii() {
+        return Err(UNSUPPORTED);
+    }
+    target.insert(name.clone());
+    Ok(())
 }
 
 fn bind_approval(raw: &str, code: &'static str, statement: usize) -> Option<StatementApproval> {
@@ -455,10 +473,21 @@ pub(crate) fn inspect(
                         required = Some(("MIG002", REVIEWED_OBJECT));
                     }
                     Ddl::Schema(s) if s.owner.is_none() && s.elements.is_empty() => {}
-                    Ddl::View(false, ..)
-                    | Ddl::Policy(_)
-                    | Ddl::AlterPolicy(_)
-                    | Ddl::Comment(_) => {}
+                    Ddl::Policy(policy) => {
+                        for role in &policy.roles {
+                            collect_policy_role(&mut admitted.policy_roles, role)
+                                .map_err(refuse)?;
+                        }
+                    }
+                    Ddl::AlterPolicy(alter) => {
+                        if let Some(roles) = &alter.roles {
+                            for role in roles {
+                                collect_policy_role(&mut admitted.policy_roles, role)
+                                    .map_err(refuse)?;
+                            }
+                        }
+                    }
+                    Ddl::View(false, ..) | Ddl::Comment(_) => {}
                     _ => return Err(refuse(UNSUPPORTED)),
                 }
             }
@@ -709,5 +738,41 @@ GRANT USAGE, SELECT ON SEQUENCE public.ledger_seq TO money_app, money_xt;
         assert_eq!(expand.approvals.len(), 3);
         assert!(expand.grant_roles.contains("money_app"));
         assert!(expand.grant_roles.contains("money_xt"));
+    }
+
+    #[test]
+    fn collects_named_policy_roles_and_skips_special_principals() {
+        let sql = "\
+CREATE POLICY p_public ON public.events FOR ALL TO PUBLIC USING (true);
+CREATE POLICY p_scoped ON public.events FOR SELECT TO events_app, events_auditor, CURRENT_USER USING (true);
+ALTER POLICY p_scoped ON public.events TO events_reader, \"public\" USING (true);
+";
+        let admitted =
+            inspect(VersionMode::Strict, &file(sql), &SqlLintOptions::default()).unwrap();
+        assert!(admitted.grant_roles.is_empty());
+        assert_eq!(
+            admitted
+                .policy_roles
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["events_app", "events_auditor", "events_reader"]
+        );
+
+        let too_long = format!(
+            "CREATE POLICY p_long ON public.events FOR ALL TO {} USING (true);",
+            "r".repeat(64)
+        );
+        assert!(matches!(
+            inspect(
+                VersionMode::Strict,
+                &file(&too_long),
+                &SqlLintOptions::default()
+            ),
+            Err(PlanningError::SafetyGate {
+                rule: UNSUPPORTED,
+                ..
+            })
+        ));
     }
 }
