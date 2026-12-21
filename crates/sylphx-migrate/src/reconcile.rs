@@ -21,6 +21,10 @@ pub enum HistoryOrigin {
     SqlxTakeover,
     /// Imported from a verified native SHA-256 ledger.
     Sha256Takeover,
+    /// Verified against the Drizzle journal and PostgreSQL ledger.
+    DrizzleTakeover,
+    /// Verified against finished Prisma migrations.
+    PrismaTakeover,
 }
 
 /// An existing history record with a digest in the native checksum format.
@@ -124,12 +128,14 @@ pub(crate) fn reconcile_base<'a>(
             .ok_or(MigrateError::MissingAppliedFile { version })?;
         verify_checksum(version, row.checksum, file.checksum)?;
     }
-    // Verified Atlas and SHA-256 stores track membership, not a watermark.
+    // Verified Atlas, Prisma and SHA-256 stores track membership, not a watermark.
     // Keep that contract even after subsequent native writes.
     let order = if applied.values().any(|row| {
         matches!(
             row.origin,
-            HistoryOrigin::AtlasTakeover | HistoryOrigin::Sha256Takeover
+            HistoryOrigin::PrismaTakeover
+                | HistoryOrigin::AtlasTakeover
+                | HistoryOrigin::Sha256Takeover
         )
     }) {
         ApplyOrder::NonLinear

@@ -116,6 +116,8 @@ impl<'a> Writer<'a> {
         state: TxStatus,
     ) -> Result<(), Error> {
         let origin = match origin {
+            HistoryOrigin::DrizzleTakeover => "drizzle_takeover",
+            HistoryOrigin::PrismaTakeover => "prisma_takeover",
             HistoryOrigin::Native => "native",
             HistoryOrigin::AtlasTakeover => "atlas_takeover",
             HistoryOrigin::SqlxTakeover => "sqlx_takeover",
@@ -693,6 +695,8 @@ pub(crate) fn decode_revision(row: Row, versions: VersionMode) -> Result<Recorde
         .and_then(|text| ContentHash::parse_hex(text).ok())
         .ok_or(Error::InvalidLedger("invalid checksum"))?;
     let origin = match origin.as_slice() {
+        b"drizzle_takeover" => HistoryOrigin::DrizzleTakeover,
+        b"prisma_takeover" => HistoryOrigin::PrismaTakeover,
         b"native" => HistoryOrigin::Native,
         b"atlas_takeover" => HistoryOrigin::AtlasTakeover,
         b"sqlx_takeover" => HistoryOrigin::SqlxTakeover,

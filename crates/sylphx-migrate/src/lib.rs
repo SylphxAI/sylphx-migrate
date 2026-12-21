@@ -35,6 +35,7 @@ mod planning_error;
 mod policy;
 mod preflight;
 pub use preflight::PreflightReport;
+mod legacy_drizzle_prisma;
 mod legacy_importers;
 mod mcp_server;
 mod reconcile;
@@ -141,7 +142,8 @@ pub trait Migrator {
 
 pub use legacy_importers::{
     DrizzleRevisionRow, ImportPreviewReport, ImportedMigration, PrismaRevisionRow,
-    load_drizzle_dir, load_prisma_dir, verify_drizzle_revisions, verify_prisma_revisions,
+    export_canonical_dir, load_drizzle_dir, load_prisma_dir, verify_drizzle_revisions,
+    verify_prisma_revisions,
 };
 pub use mcp_server::{handle_jsonrpc_message, serve_mcp_stdio};
 pub use squawk_lint::{
