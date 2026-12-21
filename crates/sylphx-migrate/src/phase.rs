@@ -134,8 +134,47 @@ fn inspect_phase(
 ) -> Result<Option<MigrationPhase>, PlanningError> {
     use MigrationPhase::{Contract, Expand};
     let declared = phase_header(file)?;
+    let (expand, first) =
+        scan_phases(statements).map_err(|statement| PlanningError::UnsupportedPhaseStatement {
+            version: file.version,
+            statement,
+        })?;
+    let contract = first.is_some();
+    if expand && contract && policy.strict_file_phases {
+        return Err(PlanningError::MixedPhasesInFile {
+            version: file.version,
+        });
+    }
+    let phase = if contract {
+        Some(Contract)
+    } else {
+        expand.then_some(Expand)
+    };
+    if let (Some(declared), Some(actual)) = (declared, phase)
+        && declared != actual
+    {
+        return Err(PlanningError::PhaseMismatch {
+            version: file.version,
+            declared,
+            actual,
+        });
+    }
+    Ok(phase)
+}
+
+#[path = "phase_report.rs"]
+mod report;
+pub use report::*;
+
+// Track every action, including expand actions within a contract ALTER TABLE.
+struct FirstContract {
+    index: usize,
+    kind: &'static str,
+}
+fn scan_phases(statements: &[Statement]) -> Result<(bool, Option<FirstContract>), usize> {
+    use MigrationPhase::{Contract, Expand};
     let mut expand = false;
-    let mut contract = false;
+    let mut first = None;
     let mut created = BTreeSet::new();
     // Never use the RLS table_key alias for ACLs or triggers: unqualified names may
     // resolve in pg_catalog or a temporary schema before public. DROP,
@@ -144,19 +183,30 @@ fn inspect_phase(
     let mut relations = BTreeSet::new();
     let mut sequences = BTreeSet::new();
     let mut functions = Vec::new();
-    let mut record = |phase| match phase {
-        Expand => expand = true,
-        Contract => contract = true,
-    };
     for (index, statement) in statements.iter().enumerate() {
+        let mut record = |phase| match phase {
+            Expand => expand = true,
+            Contract => {
+                first.get_or_insert_with(|| FirstContract {
+                    index,
+                    kind: report::kind(statement),
+                });
+            }
+        };
         match statement {
             Statement::Ddl(ddl) => match ddl.as_ref() {
                 Ddl::AlterTable(table) => {
+                    let fresh = created.contains(table_key(&table.name));
                     for action in &table.actions {
-                        record(alter_phase(
-                            action,
-                            created.contains(table_key(&table.name)),
-                        ));
+                        match alter_phase(action, fresh) {
+                            Expand => expand = true,
+                            Contract => {
+                                first.get_or_insert_with(|| FirstContract {
+                                    index,
+                                    kind: report::action_kind(action),
+                                });
+                            }
+                        }
                     }
                 }
                 Ddl::Table(table) => {
@@ -335,41 +385,16 @@ fn inspect_phase(
                 | Ddl::ReindexSchema(..)
                 | Ddl::RenameTrigger { .. }
                 | Ddl::RenameRule { .. } => {
-                    return Err(PlanningError::UnsupportedPhaseStatement {
-                        version: file.version,
-                        statement: index + 1,
-                    });
+                    return Err(index + 1);
                 }
             },
             Statement::Setting(Setting::Set(_, name, _)) if setting_name(name).is_some() => {}
             _ => {
-                return Err(PlanningError::UnsupportedPhaseStatement {
-                    version: file.version,
-                    statement: index + 1,
-                });
+                return Err(index + 1);
             }
         }
     }
-    if expand && contract && policy.strict_file_phases {
-        return Err(PlanningError::MixedPhasesInFile {
-            version: file.version,
-        });
-    }
-    let phase = if contract {
-        Some(Contract)
-    } else {
-        expand.then_some(Expand)
-    };
-    if let (Some(declared), Some(actual)) = (declared, phase)
-        && declared != actual
-    {
-        return Err(PlanningError::PhaseMismatch {
-            version: file.version,
-            declared,
-            actual,
-        });
-    }
-    Ok(phase)
+    Ok((expand, first))
 }
 
 // The scanner folds unquoted identifiers and decodes quoted identifiers.
