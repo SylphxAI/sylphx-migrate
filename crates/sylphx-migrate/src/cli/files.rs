@@ -24,17 +24,11 @@ pub(super) struct Files {
 
 impl Files {
     pub(super) fn verify_baseline(&mut self, path: &Path) -> Result<(), String> {
-        let mut pins = super::baseline::read(path)?;
-        for file in &mut self.migrations {
-            let name = &self.filenames[&file.version];
-            if let Some(pin) = pins.remove(name) {
-                pin.verify(name, file)?;
-            }
-        }
-        if !pins.is_empty() {
-            return Err("legacy lint baseline refers to a missing migration file".into());
-        }
-        Ok(())
+        sylphx_migrate::LegacyLintBaseline::from_file(path)?.verify(
+            self.migrations
+                .iter_mut()
+                .map(|file| (self.filenames[&file.version].as_str(), file)),
+        )
     }
 
     pub(super) fn read(dir: &Path, action: Action, allow_sequential: bool) -> Result<Self, String> {

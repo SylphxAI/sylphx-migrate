@@ -69,6 +69,56 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build sylphx-migrate binary
         run: cargo build --locked --bin sylphx-migrate
+      - name: Fail closed and adopt data-migrate history without replay
+        env:
+          PGPASSWORD: sylphx_ci_password
+        run: |
+          set -euo pipefail
+          export PGHOST=127.0.0.1 PGUSER=postgres
+          createdb legacy_test
+          export PGDATABASE=legacy_test
+          sql() { psql -X -v ON_ERROR_STOP=1 -Atc "$1"; }
+          dir=$(mktemp -d)
+          file="$dir/20261220000001_create_items.sql"
+          echo 'CREATE TABLE legacy_items (id bigint PRIMARY KEY);' > "$file"
+          sha=$(sha256sum "$file" | cut -d' ' -f1)
+          legacy=_data_migrate._data_schema_migrations
+          native=_sylphx_migrate.schema_migrations
+          sql "CREATE SCHEMA _data_migrate;
+               CREATE TABLE $legacy (version bigint PRIMARY KEY, checksum text NOT NULL, origin text NOT NULL, completed boolean NOT NULL);
+               INSERT INTO $legacy VALUES (20261220000001, '$sha', 'native', true);"
+          psql -X -v ON_ERROR_STOP=1 -f "$file"
+          oid=$(sql "SELECT 'legacy_items'::regclass::oid")
+          run() {
+            ./target/debug/sylphx-migrate "$@" --dir "$dir" --addr 127.0.0.1:5432 \
+              --user "$PGUSER" --database "$PGDATABASE" --password-env PGPASSWORD
+          }
+          for action in plan apply; do
+            if run "$action" > "$dir.log" 2>&1; then exit 1; fi
+            grep -F 'run import-data-migrate first' "$dir.log"
+            test "$(sql "SELECT to_regclass('$native') IS NULL")" = t
+          done
+          sql "UPDATE $legacy SET completed=false"
+          if run import-data-migrate; then exit 1; fi
+          sql "UPDATE $legacy SET completed=true, checksum=repeat('0',64)"
+          if run import-data-migrate; then exit 1; fi
+          test "$(sql "SELECT to_regclass('$native') IS NULL")" = t
+          sql "UPDATE $legacy SET checksum='$sha'"
+          run import-data-migrate | grep -F 'imported=1 already_present=0'
+          run import-data-migrate --json | grep -F '"already_present":1'
+          run plan | grep -F 'already_applied=1 pending=0'
+          run apply | grep -F 'applied=0 already_applied=1 units_executed=0'
+          test "$(sql "SELECT 'legacy_items'::regclass::oid")" = "$oid"
+          test "$(sql "SELECT * FROM $legacy")" = "20261220000001|$sha|native|t"
+          cargo test -p sylphx-migrate --test ledger_api -- --ignored
+          # Recheck optional evidence on a repeat, even if core fields still match.
+          sql "ALTER TABLE $legacy ADD COLUMN statement_approvals text,
+               ADD COLUMN concurrent_index_table_oid bigint;
+               UPDATE $legacy SET statement_approvals='unverified';"
+          if run import-data-migrate; then exit 1; fi
+          sql "UPDATE $legacy SET statement_approvals=NULL, concurrent_index_table_oid=$oid"
+          if run import-data-migrate; then exit 1; fi
+          test "$(sql "SELECT count(*) FROM $native WHERE statement_approvals IS NULL AND concurrent_index_table_oid IS NULL")" = 1
       - name: Run live PG plan -> apply -> idempotence -> prove -> MCP E2E
         env:
           PGPASSWORD: sylphx_ci_password

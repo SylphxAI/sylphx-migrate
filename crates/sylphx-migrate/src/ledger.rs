@@ -23,6 +23,14 @@ pub(crate) struct Writer<'a> {
     token: Option<String>,
 }
 
+pub(crate) fn approval_text(approvals: &[StatementApproval]) -> String {
+    approvals
+        .iter()
+        .map(|a| format!("{} {} {}: {}", a.statement, a.code, a.ticket, a.reason))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl<'a> Writer<'a> {
     pub(crate) fn acquire(conn: Connection<'a>) -> Result<Self, Error> {
         Self::acquire_with_roles(conn, &RuntimeRoles::default())
@@ -131,19 +139,7 @@ impl<'a> Writer<'a> {
         // One physical line per statement; ticket syntax excludes newlines,
         // and reasons come from a single line comment. The connection enforces
         // standard_conforming_strings; double apostrophes in the SQL literal.
-        let evidence = approvals
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{} {} {}: {}",
-                    entry.statement,
-                    entry.code,
-                    entry.ticket,
-                    entry.reason.replace('\'', "''")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let evidence = approval_text(approvals).replace('\'', "''");
         self.connection.command(
             &format!("INSERT INTO {HISTORY} (version, checksum, origin, completed, statement_approvals) VALUES ({}, '{}', 'native', {completed}, '{evidence}')", file.version, file.checksum),
             state,
@@ -331,11 +327,11 @@ pub(crate) fn read_existing_history_with_versions(
     conn: &mut Connection<'_>,
     versions: VersionMode,
 ) -> Result<Option<Vec<RecordedRevision>>, Error> {
-    if !schema_exists(conn, Idle)? {
-        return Ok(Some(Vec::new()));
-    }
     if history_exists(conn, Idle)? {
         return select_history(conn, Idle, versions).map(Some);
+    }
+    if !schema_exists(conn, Idle)? {
+        return Ok(Some(Vec::new()));
     }
     let empty = conn.query(
         &format!("SELECT pg_catalog.pg_has_role(current_user, n.nspowner, 'USAGE') AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AND pg_catalog.has_schema_privilege(n.oid, 'CREATE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c WHERE c.relnamespace = n.oid) FROM pg_catalog.pg_namespace AS n WHERE n.nspname = '{SCHEMA}'"),
@@ -391,7 +387,15 @@ fn schema_exists(conn: &mut Connection<'_>, state: TxStatus) -> Result<bool, Err
     }
 }
 
-fn history_exists(conn: &mut Connection<'_>, state: TxStatus) -> Result<bool, Error> {
+pub(crate) fn history_exists(conn: &mut Connection<'_>, state: TxStatus) -> Result<bool, Error> {
+    let exists = native_exists(conn, state)?;
+    if !exists {
+        crate::data_migrate::refuse_legacy(conn, state)?;
+    }
+    Ok(exists)
+}
+
+pub(crate) fn native_exists(conn: &mut Connection<'_>, state: TxStatus) -> Result<bool, Error> {
     let catalog = conn.query(
         &format!("SELECT c.relrowsecurity FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON c.relnamespace = n.oid WHERE n.nspname = '{SCHEMA}' AND c.relname = 'schema_migrations'"),
         state,
@@ -431,7 +435,7 @@ fn select_history(
         .collect()
 }
 
-fn decode_revision(row: Row, versions: VersionMode) -> Result<RecordedRevision, Error> {
+pub(crate) fn decode_revision(row: Row, versions: VersionMode) -> Result<RecordedRevision, Error> {
     let [Some(version), Some(checksum), Some(origin), Some(completed)] = row.as_slice() else {
         return Err(Error::InvalidLedger(
             "expected four non-null history fields",
@@ -476,29 +480,4 @@ fn decode_revision(row: Row, versions: VersionMode) -> Result<RecordedRevision, 
 }
 
 #[cfg(test)]
-mod sequential_tests {
-    use super::*;
-
-    #[test]
-    fn sequential_ledger_reads_are_scoped_to_native_and_sqlx() {
-        let row = |origin: &[u8]| {
-            vec![
-                Some(b"51".to_vec()),
-                Some(vec![b'1'; 64]),
-                Some(origin.to_vec()),
-                Some(b"t".to_vec()),
-            ]
-        };
-        for origin in [b"native".as_slice(), b"sqlx_takeover", b"sha256_takeover"] {
-            assert!(decode_revision(row(origin), VersionMode::Strict).is_err());
-            assert_eq!(
-                decode_revision(row(origin), VersionMode::LegacySqlx)
-                    .unwrap()
-                    .version
-                    .get(),
-                51
-            );
-        }
-        assert!(decode_revision(row(b"atlas_takeover"), VersionMode::LegacySqlx).is_err());
-    }
-}
+mod tests;

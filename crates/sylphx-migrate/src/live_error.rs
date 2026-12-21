@@ -28,6 +28,10 @@ pub enum LiveMigrateError {
     RuntimeRoles(&'static str),
     /// Migration metadata was unreadable or did not match the native format.
     InvalidLedger(&'static str),
+    /// A legacy ledger exists without a native ledger. No replay is safe.
+    LegacyLedgerAdoptionRequired,
+    /// The ledger changed between review and acquisition of the writer claim.
+    LedgerPreconditionFailed,
     /// Read-only plan found the reserved schema empty and owned by the migrator.
     /// Carries the full pending plan; the first apply bootstraps history.
     /// Nothing was written.
@@ -169,6 +173,8 @@ impl fmt::Display for LiveMigrateError {
                 f.write_str("migration writer claim already held or contended")
             }
             Self::RuntimeRoles(reason) => write!(f, "runtime role grants refused: {reason}"),
+            Self::LegacyLedgerAdoptionRequired => f.write_str("found _data_migrate._data_schema_migrations without native history; refusing replay; run import-data-migrate first"),
+            Self::LedgerPreconditionFailed => f.write_str("ledger changed since review; obtain and verify a new snapshot"),
             Self::InvalidLedger(reason) => write!(f, "invalid migration ledger: {reason}"),
             Self::NotBootstrapped(_) => {
                 f.write_str("not bootstrapped: no history; the first apply will bootstrap it")

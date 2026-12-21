@@ -1,5 +1,5 @@
 mod args;
-mod baseline;
+
 mod cdc;
 mod cdc_options;
 mod connection;
@@ -53,7 +53,7 @@ pub(super) const USAGE: &str = concat!(
     "           [--allow-stream-truncate] [--allow-truncate-restart-identity] [--allow-truncate-triggers] [--allow-truncate-cascade]\n",
     "           [--watermark-table <name>] [--metrics-listen <host:port>]\n",
     "           [--io-timeout-ms <ms>] [--status-interval-ms <ms>] [--reconnect-delay-ms <ms>] [--stop-at-lsn <HI/LO>]\n",
-    "       sylphx-migrate <plan|apply|reconcile-concurrent-index|import-atlas|import-sqlx|import-sha256> --dir <path>\n",
+    "       sylphx-migrate <plan|apply|reconcile-concurrent-index|import-data-migrate|import-atlas|import-sqlx|import-sha256> --dir <path>\n",
     "           --addr <host:port> --user <user> --database <db>\n",
     "           (--password-file <path> | --password-env <VAR>)\n",
     "           [--tls-ca-cert <path> --tls-server-name <name>] [--io-timeout-ms <ms>]\n",
@@ -61,7 +61,7 @@ pub(super) const USAGE: &str = concat!(
     "           [--runtime-role <name> ...] [--explicit-runtime-acl] [--strict-migrator-role]\n",
     "           [--execution-roles-file <path> --allow-execution-role <name> ...] [--source-table <schema.table>]\n",
     "reconcile-concurrent-index completes only a proven valid incomplete CREATE; never reruns SQL.\n",
-    "import-sha256 requires --source-table <schema.table>; import-atlas and import-sqlx accept an optional override.\n",
+    "import-sha256 requires --source-table <schema.table>; import-data-migrate [--json], import-atlas and import-sqlx accept an optional override.\n",
     "Runtime grants: repeat --runtime-role <name> (plan verifies; apply/reconcile grant unless --explicit-runtime-acl).\n",
     "Phase: --phase expand|contract (or --allow-contract) supports staged Expand -> Drain -> Contract rollouts.\n",
     "Reviewed SQL requires -- sylphx-migrate:approve <CODE> <ticket>: <reason> on the preceding line (MIG002 or MIG105).\n",
@@ -70,7 +70,7 @@ pub(super) const USAGE: &str = concat!(
     "TLS requires TLS 1.3 and SCRAM-SHA-256 (preferring SCRAM-SHA-256-PLUS); SCRAM without TLS is literal loopback only.\n",
     "Password files require Unix mode 0400 or 0600 and a trusted parent directory.\n",
     "Use YYYYMMDDNNNN_slug.sql or 14-digit legacy IDs for new SQL; separate expand and contract.\n",
-    "SQLx: --allow-legacy-sequential-versions permits positive 1-7 digit IDs on import-sqlx, import-sha256, plan, apply and lint.\n",
+    "SQLx: --allow-legacy-sequential-versions permits positive 1-7 digit IDs on import-data-migrate, import-sqlx, import-sha256, plan, apply and lint.\n",
 "Only these short IDs bypass phase checks without a reviewed pin; pending files run even on an empty database.
 ",
     "Lint and live actions: --legacy-lint-baseline <path> trusts exact reviewed filename/SHA-256 pins instead of SQL and phase checks.\n",
@@ -147,215 +147,8 @@ fn transport<'a>(
     }
 }
 
-fn run_diff(options: &DiffOptions) -> Result<ExitCode, String> {
-    let current = read_schema_spec(&options.current)?;
-    let desired = read_schema_spec(&options.desired)?;
-    let plan = diff_schema(&current, &desired, options.dialect).map_err(file_error)?;
-    if options.json {
-        println!("{}", plan.to_json_value().to_pretty_string());
-    } else {
-        println!("{}", plan.to_sql_script());
-    }
-    if plan.has_safety_violations() {
-        Ok(ExitCode::FAILURE)
-    } else {
-        Ok(ExitCode::SUCCESS)
-    }
-}
-
-fn run_online_plan(options: &OnlinePlanOptions) -> Result<ExitCode, String> {
-    let current = read_schema_spec(&options.current)?;
-    let desired = read_schema_spec(&options.desired)?;
-    let diff = diff_schema(&current, &desired, options.dialect).map_err(file_error)?;
-    let online_plans = compile_diff_online_plans(&current, &desired, &diff, options.config)
-        .map_err(|e| e.to_string())?;
-
-    if options.json {
-        let mut root = JsonValue::object();
-        root.insert(
-            "dialect".to_owned(),
-            JsonValue::String(diff.dialect.as_str().to_owned()),
-        );
-        root.insert(
-            "requires_online_ddl".to_owned(),
-            JsonValue::Bool(diff.requires_online_ddl()),
-        );
-        root.insert(
-            "online_plans".to_owned(),
-            JsonValue::Array(
-                online_plans
-                    .iter()
-                    .map(sylphx_migrate::OnlineDdlPlan::to_json_value)
-                    .collect(),
-            ),
-        );
-        let direct_ops: Vec<JsonValue> = diff
-            .ops
-            .iter()
-            .filter(|op| op.phase != DiffPhase::OnlineDdl)
-            .map(sylphx_migrate::PlannedDiffOp::to_json_value)
-            .collect();
-        root.insert("direct_ops".to_owned(), JsonValue::Array(direct_ops));
-        root.insert(
-            "safety_violations".to_owned(),
-            JsonValue::Array(
-                diff.safety_violations
-                    .iter()
-                    .map(|v| JsonValue::String(v.to_string()))
-                    .collect(),
-            ),
-        );
-        root.insert(
-            "warnings".to_owned(),
-            JsonValue::Array(
-                diff.warnings
-                    .iter()
-                    .map(|w| JsonValue::String(w.clone()))
-                    .collect(),
-            ),
-        );
-        let _ = BTreeMap::<String, JsonValue>::len(&root);
-        println!("{}", JsonValue::Object(root).to_pretty_string());
-    } else if online_plans.is_empty() {
-        println!(
-            "-- No online expand/backfill/swap/contract plans required (direct ops: {}).",
-            diff.ops.len()
-        );
-        println!("{}", diff.to_sql_script());
-    } else {
-        for (idx, plan) in online_plans.iter().enumerate() {
-            if idx > 0 {
-                println!();
-            }
-            println!("{}", plan.to_sql_script());
-        }
-    }
-
-    if diff.has_safety_violations() {
-        Ok(ExitCode::FAILURE)
-    } else {
-        Ok(ExitCode::SUCCESS)
-    }
-}
-
-fn run_prove(options: &ProveOptions) -> Result<ExitCode, String> {
-    let seed_sql = match &options.seed {
-        Some(path) => {
-            let bytes = fs::read(path).map_err(|_| "cannot read seed SQL file".to_owned())?;
-            Some(String::from_utf8(bytes).map_err(|_| sylphx_migrate::SQL_LEX_ERROR.to_owned())?)
-        }
-        None => None,
-    };
-    let probes = match &options.probes {
-        Some(path) => {
-            let bytes = fs::read(path).map_err(|_| "cannot read probes SQL file".to_owned())?;
-            let text =
-                String::from_utf8(bytes).map_err(|_| sylphx_migrate::SQL_LEX_ERROR.to_owned())?;
-            split_sql_statements(&text).map_err(|e| e.to_string())?
-        }
-        None => Vec::new(),
-    };
-
-    let receipt = if let Some(dir) = &options.dir {
-        let files = Files::read(dir, Action::Prove, false)?;
-        let request = ShadowProveRequest {
-            target: ProveTarget::Migrations {
-                files: &files.migrations,
-                hasher: &NativeSha256,
-            },
-            current_schema_sql: None,
-            seed_sql: seed_sql.as_deref(),
-            probes: &probes,
-            policy: options.policy,
-            safety: options.safety.clone(),
-        };
-        execute_prove(
-            options.shadow_url.as_deref(),
-            options.datad_bin.as_deref(),
-            &request,
-        )?
-    } else {
-        let current_sql = read_schema_sql_text(
-            options
-                .current
-                .as_deref()
-                .expect("validated current schema path"),
-        )?;
-        let desired_sql = read_schema_sql_text(
-            options
-                .desired
-                .as_deref()
-                .expect("validated desired schema path"),
-        )?;
-        let request = ShadowProveRequest {
-            target: ProveTarget::DeclarativeDiff {
-                current_sql: &current_sql,
-                desired_sql: &desired_sql,
-                dialect: options.dialect,
-            },
-            current_schema_sql: Some(&current_sql),
-            seed_sql: seed_sql.as_deref(),
-            probes: &probes,
-            policy: options.policy,
-            safety: options.safety.clone(),
-        };
-        execute_prove(
-            options.shadow_url.as_deref(),
-            options.datad_bin.as_deref(),
-            &request,
-        )?
-    };
-
-    if options.json {
-        println!("{}", receipt.to_pretty_json());
-    } else {
-        println!(
-            "prove: passed={} driver={} dialect={} units={} probes={} receipt_sha256={}",
-            receipt.passed,
-            receipt.driver,
-            receipt.dialect,
-            receipt.units.len(),
-            receipt.probes.len(),
-            receipt.receipt_sha256
-        );
-        for warning in &receipt.warnings {
-            println!("warning: {warning}");
-        }
-        for unit in &receipt.units {
-            if let Some(error) = &unit.error {
-                println!("unit[{}] failed ({:?}): {error}", unit.index, unit.sqlstate);
-            }
-        }
-        for (idx, probe) in receipt.probes.iter().enumerate() {
-            if let Some(error) = &probe.error {
-                println!("probe[{idx}] failed: {error}");
-            }
-        }
-    }
-
-    if receipt.passed {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
-}
-
-fn execute_prove(
-    shadow_url: Option<&str>,
-    datad_bin: Option<&Path>,
-    request: &ShadowProveRequest<'_>,
-) -> Result<sylphx_migrate::MigrationProofReceipt, String> {
-    match (shadow_url, datad_bin) {
-        (Some(url), None) => prove_migration_on_wire(url, request),
-        (None, Some(bin)) => prove_migration_on_datad_binary(bin, request),
-        (None, None) => prove_migration_on_datad(request),
-        (Some(_), Some(_)) => {
-            unreachable!("validated mutually exclusive --shadow-url and --datad-bin")
-        }
-    }
-    .map_err(|e| e.to_string())
-}
-
+mod schema;
+use schema::{run_diff, run_online_plan, run_prove};
 fn migrate(options: &Options) -> Result<ExitCode, String> {
     let Options {
         action,
@@ -370,6 +163,7 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
         execution_roles,
         allow_legacy_sequential_versions,
         before,
+        json,
         baseline,
         through,
     } = options;
@@ -475,6 +269,23 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
                 policy,
             )
             .map(print_import),
+        Action::ImportDataMigrate => migrator
+            .takeover_data_migrate(
+                source.unwrap_or(LegacyTable::DATA_MIGRATE_DEFAULT),
+                migrations,
+                policy,
+            )
+            .map(|report| {
+                if *json {
+                    let counts = serde_json::json!({
+                        "imported": report.imported,
+                        "already_present": report.already_present,
+                    });
+                    println!("{counts}");
+                } else {
+                    print_import(report);
+                }
+            }),
         Action::ImportAtlas => migrator
             .takeover_atlas_with_policy(
                 source.unwrap_or(LegacyTable::ATLAS_DEFAULT),

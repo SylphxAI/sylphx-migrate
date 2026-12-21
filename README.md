@@ -8,7 +8,7 @@ Zero-lock-in, pure-Rust PostgreSQL schema migration engine, AST lock-safety lint
 - **Pure-Rust PG Lock-Safety AST Linter (`audit`):** Powered by `sylphx-sql` — catches `SET NOT NULL` full table scans (`MIG110`), `ADD COLUMN ... NOT NULL` without constant `DEFAULT`, volatile column defaults (`MIG112`), `GENERATED ... STORED` rewrites (`MIG102`), non-concurrent index creation/deletion (`MIG104`/`MIG105`), table/column renames (`MIG111`), `ALTER COLUMN TYPE` rewrites (`MIG102`), `ADD PRIMARY KEY`/`UNIQUE` without `USING INDEX` (`MIG115`), `ADD FOREIGN KEY`/`CHECK` without `NOT VALID` (`MIG103`), `REINDEX`/`REFRESH MATERIALIZED VIEW` locks, `SET UNLOGGED`, `LOCK TABLE`/`TRUNCATE`/`CLUSTER`/`VACUUM FULL`, and schema type hygiene (`char(n)`, `timestamp`, `money`, 32-bit PKs).
 - **Online DDL Planning & Shadow Proof:** 6-stage Expand / Dual-Write / Batched Backfill / Validate / Atomic Swap / Contract planning (`online-plan`) and isolated shadow dry-run proofs emitting deterministic SHA-256 receipts (`prove`).
 - **Legacy Migration Interop:**
-  - **Live Database Ledger Takeover** (cryptographically verifies applied DB ledger rows before adopting without replay): `import-atlas`, `import-sqlx`, `import-sha256`.
+  - **Live Database Ledger Takeover** (cryptographically verifies applied DB ledger rows before adopting without replay): `import-data-migrate`, `import-atlas`, `import-sqlx`, `import-sha256`.
   - **Offline Checksum Preview** (verifies local migration journals/files & SHA-256 digests without mutating the database): `import-drizzle`, `import-prisma`.
 
 ## Command & Dialect Support Matrix
@@ -18,7 +18,7 @@ Zero-lock-in, pure-Rust PostgreSQL schema migration engine, AST lock-safety lint
 | `audit`, `lint` | Full AST lock-safety & admission checks | Basic SQL parsing |
 | `diff`, `online-plan` | Full declarative diff & 6-stage online plans | Declarative diff via `--dialect mysql|sqlite` |
 | `plan`, `apply`, `prove`, `preflight`, `reconcile-concurrent-index` | Full live PostgreSQL Wire v3 execution | PostgreSQL only |
-| `import-atlas`, `import-sqlx`, `import-sha256` | Live cryptographic ledger takeover | PostgreSQL only |
+| `import-data-migrate`, `import-atlas`, `import-sqlx`, `import-sha256` | Live cryptographic ledger takeover | PostgreSQL only |
 | `import-drizzle`, `import-prisma` | Offline directory & SHA-256 preview | Offline directory & SHA-256 preview |
 | `mcp` | Live JSON-RPC 2.0 stdio server (6 executable tools) | Same (offline tools + live PG `migrate_prove`) |
 
@@ -96,3 +96,31 @@ Advertises 6 live-executable JSON-RPC 2.0 tools: `migrate_audit_sql`, `migrate_l
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). Prebuilt binary archives include `LICENSE` and `THIRD_PARTY_NOTICES.txt`.
+
+## Adopting a data-migrate database
+
+When `_data_migrate._data_schema_migrations` exists without native history, `plan`
+and `apply` refuse to replay SQL. Stop old writers **before** adoption and keep
+those writers disabled: the two engines do not share a writer claim. Back up the
+original files and database, then run with the same connection options as `apply`:
+
+```sh
+sylphx-migrate import-data-migrate --dir migrations --addr 127.0.0.1:5432 \
+  --database app --user migrator --password-env PGPASSWORD --json
+```
+
+The importer takes the native claim and a SHARE lock on the legacy table. It
+checks completed receipts against exact local SQL bytes and copies them in one
+transaction without modifying the source. It accepts native, Atlas and SQLx
+origins; separate SHA-256 takeover provenance cannot be inferred from these rows.
+An exact repeat verifies rather than appends. Use `--source-table schema.table`
+only for relocated history; only the default name is detected automatically.
+Run `plan` to review any new files before applying them.
+
+Library callers can review `LiveMigrator::ledger_snapshot()` and pass that same
+`LedgerSnapshot` to `execute_release_with_expected_ledger` to reject a changed
+ledger under the writer claim. Bind the release files, target and policy separately.
+Each `LedgerEntry` wraps a `RecordedRevision` and its optional evidence. Use
+`inspect_incomplete_index` with the original file for a read-only catalog probe.
+`LegacyLintBaseline::parse_bytes` or `from_file`, followed by `verify` on the
+complete set of basename/file pairs, shares the CLI's reviewed-pin checks.

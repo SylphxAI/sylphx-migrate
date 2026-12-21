@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod admission;
+mod baseline;
+mod data_migrate;
+mod snapshot;
+pub use baseline::LegacyLintBaseline;
+pub use snapshot::{IncompleteIndexState, LedgerEntry, LedgerSnapshot};
 pub mod cdc;
 mod checksum;
 mod concurrent_index;
