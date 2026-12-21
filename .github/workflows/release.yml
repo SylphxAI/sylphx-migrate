@@ -84,9 +84,10 @@ jobs:
           cd dist
           for expected in sylphx-migrate-linux-amd64.tar.gz sylphx-migrate-linux-arm64.tar.gz sylphx-migrate-darwin-arm64.tar.gz; do
             test -s "$expected" || { echo "Missing or empty asset: $expected"; exit 1; }
-            tar -tzf "$expected" | grep -q "/LICENSE$"
-            tar -tzf "$expected" | grep -q "/NOTICE$"
-            tar -tzf "$expected" | grep -q "/THIRD_PARTY_NOTICES.txt$"
+            LISTING=$(tar -tzf "$expected")
+            grep -q "/LICENSE$" <<< "$LISTING"
+            grep -q "/NOTICE$" <<< "$LISTING"
+            grep -q "/THIRD_PARTY_NOTICES.txt$" <<< "$LISTING"
           done
           COUNT=$(ls -1 sylphx-migrate-*.tar.gz | wc -l)
           test "$COUNT" -eq 3
