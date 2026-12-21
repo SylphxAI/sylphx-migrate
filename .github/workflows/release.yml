@@ -28,7 +28,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: sylphx-migrate-linux-arm64
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: sylphx-migrate-darwin-arm64
     runs-on: ${{ matrix.os }}
