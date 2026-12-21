@@ -7,7 +7,7 @@ Standalone, zero-lock-in, Apache-2.0 pure-Rust schema migration engine, CLI, lib
 2. **Pure Rust & Safety:** `#![forbid(unsafe_code)]`, `missing_docs = "deny"`, zero C FFI (`libpq`).
 3. **Fail-Closed Verification:** Never bypass checksum verification, lock-safety admission, or writer locking.
 4. **Modularity:** Keep new vertical modules `<= 500` LOC and existing modules well-factored.
-5. **Agent-Native Surface:** Every CLI subcommand supports non-interactive execution and deterministic `--json` output; keep `mcp_server.rs` strictly aligned with live-executable handlers (zero stub tools).
+5. **Agent-Native Surface:** Keep batch commands non-interactive with deterministic `--json` output. `mcp` serves JSON-RPC over stdio and `mcp-tools` emits JSON directly; keep `mcp_server.rs` strictly aligned with live-executable handlers (zero stub tools).
 
 ## Build & Verify
 ```sh

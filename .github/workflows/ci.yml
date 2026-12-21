@@ -4,8 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_call:
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -61,9 +67,10 @@ jobs:
       - name: Verify public crates.io-only supply chain & permissive OSS licenses
         run: |
           python3 - <<'PY'
-          import json, pathlib, re, subprocess
-          lock = pathlib.Path("Cargo.lock").read_text()
-          bad_src = [l for l in lock.splitlines() if l.strip().startswith("source =") and "crates.io-index" not in l]
+          import json, pathlib, re, subprocess, tomllib
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          crates_io = "registry+https://github.com/rust-lang/crates.io-index"
+          bad_src = [pkg["name"] for pkg in lock["package"] if pkg.get("source", crates_io) != crates_io]
           assert not bad_src, f"Non-crates.io dependency source found: {bad_src}"
           meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version=1", "--locked"], text=True))
           disallowed = re.compile(r"\b(GPL|AGPL|LGPL|SSPL|BSL|BUSL|PROPRIETARY)\b", re.I)
@@ -240,3 +247,18 @@ jobs:
           assert len(diff_res["ops"]) == 1 and diff_res["ops"][0]["lock"]["requires_online_ddl"] is True
           print("MCP JSON-RPC 2.0 E2E PASS")
           PY
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [check, static-musl, live-postgres-e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every verification job to succeed
+        env:
+          CHECK: ${{ needs.check.result }}
+          STATIC: ${{ needs.static-musl.result }}
+          LIVE: ${{ needs.live-postgres-e2e.result }}
+        run: |
+          echo "check=$CHECK static-musl=$STATIC live-postgres-e2e=$LIVE"
+          [[ "$CHECK" == success && "$STATIC" == success && "$LIVE" == success ]] || exit 1
