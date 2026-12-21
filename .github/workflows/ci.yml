@@ -110,6 +110,7 @@ jobs:
           run apply | grep -F 'applied=0 already_applied=1 units_executed=0'
           test "$(sql "SELECT 'legacy_items'::regclass::oid")" = "$oid"
           test "$(sql "SELECT * FROM $legacy")" = "20261220000001|$sha|native|t"
+createdb -T legacy_test index_test
           cargo test -p sylphx-migrate --test ledger_api -- --ignored
           # Recheck optional evidence on a repeat, even if core fields still match.
           sql "ALTER TABLE $legacy ADD COLUMN statement_approvals text,

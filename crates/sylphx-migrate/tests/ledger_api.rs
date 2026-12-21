@@ -72,3 +72,61 @@ fn guarded_execution_checks_optional_evidence_and_releases_writer() {
     assert_eq!(execute(&snapshot).unwrap().units_executed, 0);
     assert_eq!(migrator.ledger_snapshot().unwrap(), snapshot);
 }
+
+#[test]
+#[ignore = "requires the CI index_test database fixture and psql"]
+fn inspect_incomplete_index_preserves_intent() {
+    use sylphx_migrate::IncompleteIndexState::{Absent, InvalidOnTarget, PresentOrActive};
+    let password = std::env::var("PGPASSWORD").unwrap();
+    let migrator = LiveMigrator::new(
+        "127.0.0.1:5432".parse().unwrap(),
+        "postgres",
+        "index_test",
+        LiveTransport::LoopbackScram(&password),
+        Duration::from_secs(30),
+    );
+    let sql = |statement: &str| {
+        std::process::Command::new("psql")
+            .args([
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-d",
+                "index_test",
+                "-c",
+                statement,
+            ])
+            .output()
+            .unwrap()
+    };
+    let create = "CREATE UNIQUE INDEX CONCURRENTLY probe_idx ON public.probe (id);";
+    let file = MigrationFile::parse("20261220000002_probe.sql", create, &Hasher).unwrap();
+    assert!(
+        sql(&format!(
+            "CREATE TABLE probe (id bigint); INSERT INTO probe VALUES (1), (1);
+        INSERT INTO _sylphx_migrate.schema_migrations
+        (version, checksum, origin, completed, concurrent_index_table_oid)
+        VALUES (20261220000002, '{}', 'native', false, 'probe'::regclass::oid)",
+            file.checksum.to_hex()
+        ))
+        .status
+        .success()
+    );
+    let before = migrator.ledger_snapshot().unwrap();
+    let check = |expected| {
+        assert_eq!(
+            migrator
+                .inspect_incomplete_index(&file, &ExecutionPolicy::default())
+                .unwrap(),
+            expected
+        );
+        assert_eq!(migrator.ledger_snapshot().unwrap(), before);
+    };
+    check(Absent);
+    // Duplicate keys leave an invalid index shell after the concurrent build fails.
+    assert!(!sql(create).status.success());
+    check(InvalidOnTarget);
+    assert!(sql("DROP INDEX probe_idx; TRUNCATE probe").status.success());
+    assert!(sql(create).status.success());
+    check(PresentOrActive);
+}
