@@ -23,10 +23,10 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             asset: sylphx-migrate-linux-amd64
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             asset: sylphx-migrate-linux-arm64
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -38,14 +38,43 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Set up native musl toolchain
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin sylphx-migrate
-      - name: Verify native binary & stage licensed tarball
+      - name: Verify static Linux binary and version output
+        if: runner.os == 'Linux'
+        env:
+          BIN: target/${{ matrix.target }}/release/sylphx-migrate
+        run: |
+          set -euo pipefail
+          file "$BIN" | grep -E 'statically linked|static-pie linked'
+          # ldd can return nonzero for static executables.
+          deps=$(ldd "$BIN" 2>&1 || true)
+          versions=$(readelf --version-info "$BIN")
+          if grep -E 'libc[.]so|GLIBC_' <<< "$deps $versions"; then
+            exit 1
+          fi
+          version=$("$BIN" --version 2> "$RUNNER_TEMP/version.stderr")
+          cat "$RUNNER_TEMP/version.stderr" >&2
+          test ! -s "$RUNNER_TEMP/version.stderr"
+          echo "$version"
+          [[ $version =~ ^sylphx-migrate[[:blank:]][0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]
+      - name: Check macOS version output
+        if: runner.os == 'macOS'
+        run: target/${{ matrix.target }}/release/sylphx-migrate --version
+      - name: Stage licensed tarball
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/sylphx-migrate"
           chmod +x "$BIN"
-          "$BIN" --version
           STAGE="stage/${{ matrix.asset }}"
           mkdir -p "$STAGE" dist
           cp "$BIN" "$STAGE/sylphx-migrate"

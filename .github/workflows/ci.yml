@@ -14,6 +14,41 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  static-musl:
+    name: Verify static Linux binary
+    runs-on: ubuntu-latest
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin sylphx-migrate
+      - name: Verify static Linux binary and version output
+        env:
+          BIN: target/x86_64-unknown-linux-musl/release/sylphx-migrate
+        run: |
+          set -euo pipefail
+          file "$BIN" | grep -E 'statically linked|static-pie linked'
+          # ldd can return nonzero for static executables.
+          deps=$(ldd "$BIN" 2>&1 || true)
+          versions=$(readelf --version-info "$BIN")
+          if grep -E 'libc[.]so|GLIBC_' <<< "$deps $versions"; then
+            exit 1
+          fi
+          version=$("$BIN" --version 2> "$RUNNER_TEMP/version.stderr")
+          cat "$RUNNER_TEMP/version.stderr" >&2
+          test ! -s "$RUNNER_TEMP/version.stderr"
+          echo "$version"
+          [[ $version =~ ^sylphx-migrate[[:blank:]][0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]
+
   check:
     name: Format, Clippy, Unit Tests & Supply Chain
     runs-on: ubuntu-latest
