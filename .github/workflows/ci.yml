@@ -35,40 +35,16 @@ jobs:
       contracts-cmd: bash scripts/ci-static.sh && bash scripts/ci-contracts.sh
       use-postgres: true
       chaos-cmd: bash scripts/ci-chaos.sh
-      e2e-cmd: bash scripts/ci-live-postgres-e2e.sh
+      e2e-cmd: bash scripts/ci-released-consumer.sh && bash scripts/ci-live-postgres-e2e.sh
       live-probe-cmd: ""
 
   # Top-level verdict publishes exact check name `ci-ok` required by rulesets
   # and tree-verified-check (never nested `gates / ci-ok`), and fails closed if
   # `gates` is skipped when admission is refused.
-  consumer:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - name: Exercise released CLI outside the workspace
-        run: |
-          set -euo pipefail
-          export PGHOST=127.0.0.1 PGPORT=55476 PGUSER=postgres PGDATABASE=migrate_consumer
-          export PGPASSWORD=$(openssl rand -hex 24)
-          export POSTGRES_PASSWORD=$PGPASSWORD POSTGRES_DB=$PGDATABASE
-          id=$(docker run -d -e POSTGRES_PASSWORD -e POSTGRES_DB -p 127.0.0.1:55476:5432 postgres:16)
-          trap 'docker rm -f "$id" >/dev/null' EXIT
-          for i in {1..60}; do
-            if psql -XwtAc 'SELECT 1' >/dev/null 2>&1; then break; fi
-            sleep 1
-          done
-          env -i PATH=/usr/bin:/bin PGHOST="$PGHOST" PGPORT="$PGPORT" PGUSER="$PGUSER" \
-            PGDATABASE="$PGDATABASE" PGPASSWORD="$PGPASSWORD" bash scripts/released-consumer.sh
-
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [gates, consumer]
+    needs: [gates]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -78,4 +54,4 @@ jobs:
       - uses: SylphxAI/.github/.github/actions/ci-ok@main
         with:
           needs: ${{ toJSON(needs) }}
-          required: gates,consumer
+          required: gates
