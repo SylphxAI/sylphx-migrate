@@ -975,7 +975,7 @@ pub fn prove_migration_on_shadow(
         .iter()
         .map(|sql| {
             let sql = sql.trim();
-            if !sql.is_empty() && (driver.name() == cow::DRIVER || plans::is_explain(sql)) {
+            if !sql.is_empty() && (driver.name() == cow::DRIVER || plans::is_explain(sql)?) {
                 plans::capture(&mut *session, sql).map(Some)
             } else {
                 Ok(None)
@@ -1032,7 +1032,7 @@ pub fn prove_migration_on_shadow(
             if trimmed.is_empty() {
                 continue;
             }
-            let is_explain = plans::is_explain(trimmed);
+            let is_explain = plans::is_explain(trimmed)?;
             let mut candidate_plan = None;
             let res = if let Some(before) = &baseline_plan {
                 plans::capture(&mut *session, trimmed).and_then(|after| {

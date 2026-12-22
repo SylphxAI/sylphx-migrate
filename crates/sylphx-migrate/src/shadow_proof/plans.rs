@@ -68,7 +68,7 @@ pub(super) fn capture(
         return Err(ShadowDriverError::new("expected one workload probe"));
     };
     let mut query = sql.as_str();
-    if is_explain(query) {
+    if is_explain(query)? {
         query = query[7..].trim_start();
     }
     if !query.split_ascii_whitespace().next().is_some_and(|word| {
@@ -89,9 +89,14 @@ pub(super) fn capture(
     Ok(plan.clone())
 }
 
-pub(super) fn is_explain(sql: &str) -> bool {
-    sql.get(..7)
-        .is_some_and(|word| word.eq_ignore_ascii_case("explain"))
+pub(super) fn is_explain(sql: &str) -> Result<bool, ShadowDriverError> {
+    let statements = split_sql_statements(sql)?;
+    let [body] = statements.as_slice() else {
+        return Err(ShadowDriverError::new("expected one workload probe"));
+    };
+    Ok(body
+        .get(..7)
+        .is_some_and(|word| word.eq_ignore_ascii_case("explain")))
 }
 
 pub(super) fn check(before: &str, after: &str) -> Result<(), ShadowDriverError> {
@@ -118,6 +123,12 @@ pub(super) fn check(before: &str, after: &str) -> Result<(), ShadowDriverError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn comments_cannot_hide_explain() {
+        assert!(is_explain("/* probe */ -- test\n ; EXPLAIN SELECT 1").unwrap());
+        assert!(is_explain("SELECT 1; EXPLAIN SELECT 2").is_err());
+        assert!(!is_explain("SELECT 'EXPLAIN'").unwrap());
+    }
     #[test]
     fn exchanged_scans_are_not_equivalent() {
         let plan = |schema: &str, alias: &str| {
