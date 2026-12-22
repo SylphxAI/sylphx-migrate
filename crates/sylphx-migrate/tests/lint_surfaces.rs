@@ -41,9 +41,14 @@ fn mcp(args: Value) -> Value {
 
 #[test]
 fn cli_and_mcp_match_seal_planning() {
-    let root = std::env::temp_dir().join(format!("lint-surfaces-{}", std::process::id()));
+    use std::hash::{BuildHasher, RandomState};
+    let root = std::env::temp_dir().join(format!(
+        "lint-surfaces-{:x}",
+        RandomState::new().hash_one(std::process::id())
+    ));
+    fs::create_dir(&root).unwrap();
     let dir = root.join("sql");
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
     let baseline = root.join("pins.json");
     let pin = json!([{"file":NAME,"sha256":format!("{:x}",Sha256::digest(RLS)),"engine_finding":"MIG106","justification":"reviewed legacy migration","findings":[]}]);
     fs::write(&baseline, pin.to_string()).unwrap();
@@ -170,6 +175,20 @@ fn cli_and_mcp_match_seal_planning() {
             ok,
         );
     }
+    use sylphx_migrate::{
+        HistoryOrigin, LegacyDigestVerifier,
+        directory::{Digests, Selection},
+    };
+    fs::write(dir.join(NAME), RLS).unwrap();
+    let files = Selection::new(&dir).load(Digests::Sqlx).unwrap();
+    let a = &files.migrations()[0];
+    let b = MigrationFile::parse(NAME, DROP, &NativeSha256).unwrap();
+    let digest = format!("{:x}", sha2::Sha384::digest(RLS));
+    let verify =
+        |origin, file: &MigrationFile| files.verify_legacy_digest(origin, a.version, &digest, file);
+    assert!(verify(HistoryOrigin::SqlxTakeover, a).is_ok());
+    assert!(verify(HistoryOrigin::SqlxTakeover, &b).is_err());
+    assert!(verify(HistoryOrigin::AtlasTakeover, a).is_err());
     fs::remove_dir_all(root).unwrap();
 }
 

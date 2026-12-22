@@ -192,7 +192,7 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
         Action::ImportSqlx => Digests::Sqlx,
         _ => Digests::Native,
     })?;
-    let migrations = &files.migrations;
+    let migrations = files.migrations();
     let (addr, tls, secret) = target.connect_options()?;
     let transport = transport(&tls, &secret);
     let max_decl_stmt_ms = migrations

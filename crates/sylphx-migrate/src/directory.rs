@@ -31,12 +31,18 @@ pub enum Digests {
 /// Validated migration directory and optional takeover evidence.
 pub struct Files {
     /// Selected files in filename order.
-    pub migrations: Vec<MigrationFile>,
+    migrations: Vec<MigrationFile>,
+    digests: Digests,
     legacy: BTreeMap<NonZeroU64, String>,
     filenames: BTreeMap<NonZeroU64, String>,
 }
 
 impl Files {
+    /// Immutable selection bound to the verified digest evidence.
+    pub fn migrations(&self) -> &[MigrationFile] {
+        &self.migrations
+    }
+
     fn verify_baseline(&mut self, path: &Path) -> Result<(), String> {
         crate::LegacyLintBaseline::from_file(path)?.verify(
             self.migrations
@@ -111,6 +117,7 @@ impl Files {
             return Err("migration directory has no SQL files".into());
         }
         Ok(Self {
+            digests,
             migrations,
             legacy,
             filenames,
@@ -143,7 +150,11 @@ impl LegacyDigestVerifier for Files {
         digest: &str,
         file: &MigrationFile,
     ) -> Result<(), LegacyDigestMismatch> {
-        if origin != HistoryOrigin::Native
+        if matches!(
+            (self.digests, origin),
+            (Digests::Sqlx, HistoryOrigin::SqlxTakeover)
+                | (Digests::Atlas, HistoryOrigin::AtlasTakeover)
+        ) && self.migrations.contains(file)
             && file.version == version
             && self
                 .legacy
@@ -161,6 +172,13 @@ impl LegacyDigestVerifier for Files {
         revisions: &[AtlasRevisionInfo<'_>],
         files: &BTreeMap<NonZeroU64, &MigrationFile>,
     ) -> Result<(), (Option<NonZeroU64>, &'static str)> {
+        if self.digests != Digests::Atlas
+            || files
+                .iter()
+                .any(|(version, file)| *version != file.version || !self.migrations.contains(file))
+        {
+            return Err((None, "legacy digest evidence did not match SQL"));
+        }
         let mut applied: Vec<(&MigrationFile, &str, &AtlasRevisionInfo<'_>)> =
             Vec::with_capacity(revisions.len());
         for rev in revisions {

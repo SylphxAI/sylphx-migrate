@@ -25,8 +25,17 @@ sylphx-sql = { path = "../sylphx-sql", version = "0.2.2" }
 workspace = true
 
 [features]
+live-postgres = []
 lean-oracle = []
 
 [[test]]
 name = "lean_differential"
 required-features = ["lean-oracle"]
+
+[[test]]
+name = "live_shadow_cow"
+required-features = ["live-postgres"]
+
+[[test]]
+name = "live_online_ddl"
+required-features = ["live-postgres"]

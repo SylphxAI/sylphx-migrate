@@ -108,7 +108,6 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "requires isolated loopback PostgreSQL and psql"]
 fn session_lease_survives_throttle_and_dead_backend_resumes() {
     let f = Fixture::new("resume");
     let plan = f.plan(1200);
@@ -169,7 +168,6 @@ fn session_lease_survives_throttle_and_dead_backend_resumes() {
 }
 
 #[test]
-#[ignore = "requires isolated loopback PostgreSQL and psql"]
 fn nowait_contention_is_bounded_and_checkpoint_retry_is_atomic() {
     let f = Fixture::new("locks");
     let plan = f.plan(0);
@@ -231,7 +229,6 @@ fn nowait_contention_is_bounded_and_checkpoint_retry_is_atomic() {
 }
 
 #[test]
-#[ignore = "requires isolated loopback PostgreSQL and psql"]
 fn non_lock_failure_is_not_replayed_and_abort_releases_lease() {
     let f = Fixture::new("abort");
     let plan = f.plan(0);

@@ -1,4 +1,4 @@
-//! PG_BINDIR=/path/to/postgresql/bin cargo test -p sylphx-migrate --test live_shadow_cow -- --ignored
+//! PG_BINDIR=/path/to/postgresql/bin cargo test -p sylphx-migrate --features live-postgres --test live_shadow_cow
 use std::{
     fs,
     io::{Read, Write},
@@ -18,7 +18,6 @@ impl Drop for Fixture {
 }
 
 #[test]
-#[ignore = "requires non-root PostgreSQL binaries and a reflink-capable filesystem"]
 fn isolated_reflink_and_index_regression() {
     let bin = PathBuf::from(std::env::var_os("PG_BINDIR").expect("set PG_BINDIR"));
     let mut random = [0; 24];

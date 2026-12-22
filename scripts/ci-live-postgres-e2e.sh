@@ -40,7 +40,7 @@ for pg in 17 18; do
   test "$ready" -eq 1 || { echo "::error::postgres:${pg} failed readiness"; exit 1; }
 
   # Online DDL fixtures refuse the default port; use the second loopback binding.
-  PGPORT=15432 cargo test --locked -p sylphx-migrate --test live_online_ddl -- --ignored
+  PGPORT=15432 cargo test --locked -p sylphx-migrate --features live-postgres --test live_online_ddl
 
   work=$(mktemp -d)
   # Fail closed and adopt data-migrate history without replay.
@@ -204,4 +204,4 @@ truncate -s 1G "$cow/disk"
 mkfs.btrfs -q "$cow/disk"
 sudo mount -t btrfs -o loop,nodev,nosuid "$cow/disk" "$cow/fs"
 sudo chown "$(id -u):$(id -g)" "$cow/fs"
-TMPDIR="$cow/fs" cargo test --locked -p sylphx-migrate --test live_shadow_cow -- --ignored
+TMPDIR="$cow/fs" cargo test --locked -p sylphx-migrate --features live-postgres --test live_shadow_cow

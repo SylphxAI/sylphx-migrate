@@ -19,20 +19,37 @@ struct Node {
     total_cost: f64,
     #[serde(rename = "Relation Name")]
     relation_name: Option<String>,
+    schema: Option<String>,
+    alias: Option<String>,
     #[serde(default)]
     plans: Vec<Node>,
 }
 
+type Target<'a> = (&'a str, &'a str, &'a str);
 impl Node {
-    fn seq_scans<'a>(&'a self, scans: &mut BTreeMap<&'a str, usize>) {
+    fn seq_scans<'a>(
+        &'a self,
+        scans: &mut BTreeMap<Target<'a>, usize>,
+    ) -> Result<(), ShadowDriverError> {
         if self.node_type == "Seq Scan" {
             *scans
-                .entry(self.relation_name.as_deref().unwrap_or("?"))
+                .entry((
+                    self.schema
+                        .as_deref()
+                        .ok_or_else(|| ShadowDriverError::new("missing schema"))?,
+                    self.relation_name
+                        .as_deref()
+                        .ok_or_else(|| ShadowDriverError::new("missing relation"))?,
+                    self.alias
+                        .as_deref()
+                        .ok_or_else(|| ShadowDriverError::new("missing alias"))?,
+                ))
                 .or_default() += 1;
         }
         for child in &self.plans {
-            child.seq_scans(scans);
+            child.seq_scans(scans)?;
         }
+        Ok(())
     }
 }
 
@@ -61,7 +78,7 @@ pub(super) fn capture(
             "plan gate requires SELECT or WITH, optionally prefixed by plain EXPLAIN",
         ));
     }
-    let out = session.execute(&format!("EXPLAIN (FORMAT JSON) {query}"))?;
+    let out = session.execute(&format!("EXPLAIN (VERBOSE, FORMAT JSON) {query}"))?;
     let [row] = out.rows.as_slice() else {
         return Err(ShadowDriverError::new("missing EXPLAIN row"));
     };
@@ -80,12 +97,12 @@ pub(super) fn is_explain(sql: &str) -> bool {
 pub(super) fn check(before: &str, after: &str) -> Result<(), ShadowDriverError> {
     let (before, after) = (parse(before)?, parse(after)?);
     let (mut old, mut new) = (BTreeMap::new(), BTreeMap::new());
-    before.seq_scans(&mut old);
-    after.seq_scans(&mut new);
+    before.seq_scans(&mut old)?;
+    after.seq_scans(&mut new)?;
     for (name, count) in new {
-        if count > old.get(name).copied().unwrap_or_default() {
+        if count > old.get(&name).copied().unwrap_or_default() {
             return Err(ShadowDriverError::new(format!(
-                "plan regression: new Seq Scan on {name}"
+                "plan regression: new Seq Scan on {name:?}"
             )));
         }
     }
@@ -101,6 +118,16 @@ pub(super) fn check(before: &str, after: &str) -> Result<(), ShadowDriverError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exchanged_scans_are_not_equivalent() {
+        let plan = |schema: &str, alias: &str| {
+            format!(
+                r#"[{{"Plan":{{"Node Type":"Seq Scan","Total Cost":100,"Schema":"{schema}","Relation Name":"items","Alias":"{alias}"}}}}]"#
+            )
+        };
+        assert!(check(&plan("a", "x"), &plan("b", "x")).is_err());
+        assert!(check(&plan("a", "x"), &plan("a", "y")).is_err());
+    }
     #[test]
     fn cost_threshold_and_invalid_evidence() {
         let plan = |cost| format!(r#"[{{"Plan":{{"Node Type":"Result","Total Cost":{cost}}}}}]"#);
