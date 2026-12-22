@@ -18,8 +18,8 @@ ctrlc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sylphx-pgwire = { path = "../sylphx-pgwire", version = "0.2.2" }
-sylphx-sql = { path = "../sylphx-sql", version = "0.2.2" }
+sylphx-pgwire = { git = "https://github.com/SylphxAI/sylphx-pg-foundation.git", rev = "0362b5151ae56e671d2a5437de2e526ee973d95c", version = "0.2.2" }
+sylphx-sql = { git = "https://github.com/SylphxAI/sylphx-pg-foundation.git", rev = "0362b5151ae56e671d2a5437de2e526ee973d95c", version = "0.2.2" }
 
 [lints]
 workspace = true

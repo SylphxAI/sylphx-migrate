@@ -49,20 +49,6 @@
       "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18.",
       "reviewed_at": "2026-12-21",
       "expires_at": "2027-03-19"
-    },
-    {
-      "path": "crates/sylphx-pgwire/src/backend.rs",
-      "test": "bench_sylphx_pgwire_zero_copy",
-      "reason": "Manual --release microbenchmark for zero-copy DataRow streaming; excluded from pre-merge CI per non-deterministic timing policy.",
-      "reviewed_at": "2026-12-21",
-      "expires_at": "2027-03-19"
-    },
-    {
-      "path": "crates/sylphx-pgwire/src/backend.rs",
-      "test": "bench_sylphx_pgwire_codec",
-      "reason": "Manual --release microbenchmark for pgwire framing hot paths; excluded from pre-merge CI per non-deterministic timing policy.",
-      "reviewed_at": "2026-12-21",
-      "expires_at": "2027-03-19"
     }
   ]
 }
