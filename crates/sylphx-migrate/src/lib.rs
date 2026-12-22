@@ -90,7 +90,7 @@ pub use online_ddl::{
 pub use pg_wire::LiveTransport;
 pub use phase::{
     ContractStatementEvidence, MigrationPhaseReport, ReleasePhasePolicy, classify_migration_phase,
-    classify_release_phase, has_contract_phase_header, inspect_migration_phase,
+    classify_release_phase, has_contract_phase_header, inspect_migration_phase, reviewed_phase,
 };
 pub use planning_error::PlanningError;
 pub use policy::{SafetyPolicy, SafetyViolation, StatementOp, evaluate_safety_gates};
