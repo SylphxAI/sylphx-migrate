@@ -66,7 +66,7 @@ pub struct MigrationFile {
 }
 
 impl MigrationFile {
-    /// Trust a reviewed historical file instead of SQL and phase admission.
+    /// Trust a reviewed historical file instead of SQL admission; contract markers still require drain.
     /// Call only after matching the manifest basename. Recheck mutable SQL on use.
     pub fn pin_legacy_sql(
         &mut self,
