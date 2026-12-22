@@ -109,6 +109,25 @@ pub(super) fn permanent_denial(db: &str, evidence: &str, attempt: impl Fn() -> E
             "ALTER TABLE {evidence} RENAME CONSTRAINT custom_fk TO sha256_takeover_evidence_version_fkey"
         ),
     );
+    sql(
+        db,
+        &format!("GRANT MAINTAIN ON {evidence} TO fixture_owner"),
+    );
+    let maintenance = state();
+    assert_eq!(attempt().sqlstate(), Some("42501"));
+    assert_eq!(state(), maintenance);
+    assert_dirty();
+    sql(db,&format!("REVOKE MAINTAIN ON {evidence} FROM fixture_owner;
+        CREATE FUNCTION public.late_reference() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$ BEGIN
+        INSERT INTO {evidence} SELECT OLD.version,source,destructive_overrides,source_schema,source_table,source_oid FROM {evidence}; RETURN OLD; END $$;
+        CREATE CONSTRAINT TRIGGER late_reference AFTER DELETE ON {HISTORY} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.late_reference()"));
+    assert_eq!(attempt().sqlstate(), Some("42501"));
+    assert_eq!(state(), initial);
+    assert_dirty();
+    sql(
+        db,
+        &format!("DROP TRIGGER late_reference ON {HISTORY}; DROP FUNCTION public.late_reference()"),
+    );
     let mut holder = Command::new("psql")
         .args(["-XAtq", "-v", "ON_ERROR_STOP=1", "-d", db])
         .stdin(Stdio::piped())

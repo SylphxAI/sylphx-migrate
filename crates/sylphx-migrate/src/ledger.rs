@@ -521,6 +521,8 @@ fn repair_evidence_fk(
            AND c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relhassubclass
            AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
            AND NOT pg_catalog.has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+           AND CASE WHEN pg_catalog.current_setting('server_version_num')::integer >= 170000
+                    THEN NOT pg_catalog.has_table_privilege(c.oid, 'MAINTAIN') ELSE true END
            AND NOT pg_catalog.has_any_column_privilege(c.oid, 'INSERT,UPDATE,REFERENCES')
            AND pg_catalog.has_table_privilege(con.confrelid, 'DELETE')"
     ), InTransaction)?;
@@ -559,6 +561,11 @@ fn repair_evidence_fk(
     // A user trigger on history can run in our own transaction, even though
     // other sessions cannot write evidence while the ALTER lock is held.
     *stage = "verify cleanup";
+    conn.command(
+        "SET CONSTRAINTS ALL IMMEDIATE",
+        InTransaction,
+        "SET CONSTRAINTS",
+    )?;
     if !conn.query(&format!("SELECT 1 FROM ONLY {EVIDENCE} WHERE version={version} UNION ALL SELECT 1 FROM ONLY {HISTORY} WHERE version={version}"), InTransaction)?.rows.is_empty() {
         conn.command("ROLLBACK", Idle, "ROLLBACK")?;
         return Ok(false);
