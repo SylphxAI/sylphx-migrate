@@ -77,6 +77,7 @@ pub enum LiveMigrateError {
 /// sanitized catalog message (passwords and SQL literals redacted).
 pub struct DatabaseError {
     sqlstate: String,
+    pub(crate) evidence_ri: bool,
     message: String,
     sanitized_message: String,
     version: Option<NonZeroU64>,
@@ -108,6 +109,16 @@ impl DatabaseError {
     #[must_use]
     pub fn sanitized_message(&self) -> &str {
         &self.sanitized_message
+    }
+
+    pub(crate) fn repair_failed(
+        mut self,
+        stage: &str,
+        failure: LiveMigrateError,
+    ) -> LiveMigrateError {
+        self.sanitized_message
+            .push_str(&format!("; evidence repair ({stage}): {failure}"));
+        LiveMigrateError::Database(self)
     }
 
     pub(crate) fn with_version(mut self, version: NonZeroU64) -> Self {
@@ -149,6 +160,11 @@ impl DatabaseError {
         };
         Ok(Self {
             sqlstate: sqlstate.into(),
+            // Only keep the classification, never the server context or SQL.
+            evidence_ri: fields.get(b'W').is_some_and(|context| {
+                context.contains("FROM ONLY \"_sylphx_migrate\".\"sha256_takeover_evidence\"")
+                    && context.contains("FOR KEY SHARE")
+            }),
             message,
             sanitized_message,
             version: None,

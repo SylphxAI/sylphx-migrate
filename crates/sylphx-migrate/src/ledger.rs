@@ -239,10 +239,15 @@ impl<'a> Writer<'a> {
             // read-only ACL) and retry the exact DELETE.
             Err(Error::Database(err))
                 if err.sqlstate() == "42501"
-                    && err.message() == "permission denied for table sha256_takeover_evidence"
+                    && err.evidence_ri
                     && self.connection.status() == Some(Idle) =>
             {
-                repair_evidence_fk(&mut self.connection, &sql, Error::Database(err))
+                let mut stage = "engine";
+                match repair_evidence_fk(&mut self.connection, &sql, file.version, &mut stage) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(Error::Database(err)),
+                    Err(failure) => Err(err.repair_failed(stage, failure)),
+                }
             }
             Err(err) => Err(err),
         }
@@ -476,12 +481,18 @@ fn unlock_advisory(conn: &mut Connection<'_>) -> Result<(), Error> {
 fn repair_evidence_fk(
     conn: &mut Connection<'_>,
     delete: &str,
-    original: Error,
-) -> Result<(), Error> {
-    if !matches!(conn.detect_flavor(Idle), Ok(EngineFlavor::StockPostgres)) {
-        return Err(original);
+    version: NonZeroU64,
+    stage: &mut &'static str,
+) -> Result<bool, Error> {
+    if conn.detect_flavor(Idle)? != EngineFlavor::StockPostgres {
+        return Ok(false);
     }
-    conn.command("BEGIN", InTransaction, "BEGIN")?;
+    *stage = "lock";
+    conn.command(
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+        InTransaction,
+        "BEGIN",
+    )?;
     conn.command("SET LOCAL lock_timeout = '1s'", InTransaction, "SET")?;
     conn.command(
         &format!("LOCK TABLE ONLY {HISTORY} IN ACCESS EXCLUSIVE MODE"),
@@ -495,6 +506,7 @@ fn repair_evidence_fk(
         InTransaction,
         "LOCK TABLE",
     )?;
+    *stage = "eligibility";
     let found = conn.query(&format!(
         "SELECT 1 FROM pg_catalog.pg_constraint con
          JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
@@ -505,15 +517,18 @@ fn repair_evidence_fk(
            AND con.confupdtype = 'a' AND con.confdeltype = 'a' AND con.confmatchtype = 's'
            AND con.conkey = ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid=con.conrelid AND attname='version')]
            AND con.confkey = ARRAY[(SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid=con.confrelid AND attname='version')]
-           AND c.relowner = current_user::pg_catalog.regrole
-           AND NOT pg_catalog.has_table_privilege(c.oid, 'UPDATE')
+           AND c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname=current_user)
+           AND c.relkind='r' AND NOT c.relrowsecurity AND NOT c.relhassubclass
+           AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+           AND NOT pg_catalog.has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+           AND NOT pg_catalog.has_any_column_privilege(c.oid, 'INSERT,UPDATE,REFERENCES')
            AND pg_catalog.has_table_privilege(con.confrelid, 'DELETE')"
     ), InTransaction)?;
     if found.rows.len() != 1 {
         conn.command("ROLLBACK", Idle, "ROLLBACK")?;
-        return Err(original);
+        return Ok(false);
     }
-    // Writer::release rolls back any server error before releasing the claim.
+    *stage = "drop legacy constraint";
     conn.command(
         &format!(
             "ALTER TABLE ONLY {EVIDENCE} DROP CONSTRAINT sha256_takeover_evidence_version_fkey"
@@ -521,8 +536,36 @@ fn repair_evidence_fk(
         InTransaction,
         "ALTER TABLE",
     )?;
-    conn.command(delete, InTransaction, "DELETE 1")?;
-    conn.command("COMMIT", Idle, "COMMIT")
+    // ALTER now holds ACCESS EXCLUSIVE. Check after the upgrade, with a fresh
+    // snapshot, so no concurrent evidence writer can slip past this check.
+    *stage = "dependent evidence";
+    if !conn
+        .query(
+            &format!("SELECT 1 FROM ONLY {EVIDENCE} WHERE version={version}"),
+            InTransaction,
+        )?
+        .rows
+        .is_empty()
+    {
+        conn.command("ROLLBACK", Idle, "ROLLBACK")?;
+        return Ok(false);
+    }
+    *stage = "guarded delete";
+    let result = conn.query(delete, InTransaction)?;
+    if result.tag != "DELETE 1" || !result.rows.is_empty() {
+        conn.command("ROLLBACK", Idle, "ROLLBACK")?;
+        return Err(Error::Protocol("expected one aborted index intent"));
+    }
+    // A user trigger on history can run in our own transaction, even though
+    // other sessions cannot write evidence while the ALTER lock is held.
+    *stage = "verify cleanup";
+    if !conn.query(&format!("SELECT 1 FROM ONLY {EVIDENCE} WHERE version={version} UNION ALL SELECT 1 FROM ONLY {HISTORY} WHERE version={version}"), InTransaction)?.rows.is_empty() {
+        conn.command("ROLLBACK", Idle, "ROLLBACK")?;
+        return Ok(false);
+    }
+    *stage = "commit";
+    conn.command("COMMIT", Idle, "COMMIT")?;
+    Ok(true)
 }
 
 fn bootstrap_claim(

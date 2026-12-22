@@ -33,6 +33,113 @@ pub(super) fn check_exclusion(db: &str, attempt: impl Fn() -> Error) {
 pub(super) fn permanent_denial(db: &str, evidence: &str, attempt: impl Fn() -> Error) {
     sql(
         db,
+        &format!("ALTER TABLE {evidence} ADD FOREIGN KEY(version) REFERENCES {HISTORY}(version)"),
+    );
+    let state = || {
+        sql(
+            db,
+            &format!(
+                "SELECT c.oid, t.relacl, (SELECT count(*) FROM {evidence}), (SELECT count(*) FROM {LOCK}) FROM pg_constraint c JOIN pg_class t ON t.oid=c.conrelid WHERE c.conrelid='{evidence}'::regclass AND c.contype='f'"
+            ),
+        )
+    };
+    let initial = state();
+    assert!(initial.ends_with("|1|0"));
+    let assert_dirty = || {
+        assert_eq!(
+            sql(
+                db,
+                &format!("SELECT version FROM {HISTORY} WHERE NOT completed")
+            ),
+            "20261220000002"
+        )
+    };
+    for (action, diagnostic) in [
+        ("RETURN NULL;", "expected one aborted index intent"),
+        ("RAISE EXCEPTION 'fixture failure';", "P0001"),
+    ] {
+        // Only interfere after the ALTER succeeded. Failure must undo that ALTER.
+        sql(db,&format!("CREATE OR REPLACE FUNCTION public.reject_repair() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='{evidence}'::regclass AND contype='f') THEN {action} END IF;
+           RETURN OLD; END $$;
+           CREATE TRIGGER reject_repair BEFORE DELETE ON {HISTORY} FOR EACH ROW EXECUTE FUNCTION public.reject_repair()"));
+        let err = attempt();
+        assert!(
+            err.to_string().contains("42501")
+                && err.to_string().contains("guarded delete")
+                && err.to_string().contains(diagnostic),
+            "{err}"
+        );
+        assert_eq!(state(), initial);
+        assert_dirty();
+        sql(db, &format!("DROP TRIGGER reject_repair ON {HISTORY}"));
+    }
+    sql(
+        db,
+        &format!(
+            "INSERT INTO {evidence} SELECT 20261220000002,source,destructive_overrides,source_schema,source_table,source_oid FROM {evidence}"
+        ),
+    );
+    let referenced = state();
+    assert_eq!(attempt().sqlstate(), Some("42501"));
+    assert_eq!(state(), referenced);
+    assert_dirty();
+    sql(
+        db,
+        &format!(
+            "DELETE FROM {evidence} WHERE version=20261220000002; GRANT INSERT(version) ON {evidence} TO fixture_owner"
+        ),
+    );
+    let unexpected = state();
+    assert_eq!(attempt().sqlstate(), Some("42501"));
+    assert_eq!(state(), unexpected);
+    assert_dirty();
+    sql(
+        db,
+        &format!(
+            "REVOKE INSERT(version) ON {evidence} FROM fixture_owner; ALTER TABLE {evidence} RENAME CONSTRAINT sha256_takeover_evidence_version_fkey TO custom_fk"
+        ),
+    );
+    assert_eq!(attempt().sqlstate(), Some("42501"));
+    assert_eq!(state(), initial);
+    assert_dirty();
+    sql(
+        db,
+        &format!(
+            "ALTER TABLE {evidence} RENAME CONSTRAINT custom_fk TO sha256_takeover_evidence_version_fkey"
+        ),
+    );
+    let mut holder = Command::new("psql")
+        .args(["-XAtq", "-v", "ON_ERROR_STOP=1", "-d", db])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = holder.stdin.take().unwrap();
+    writeln!(
+        input,
+        "BEGIN; LOCK TABLE {evidence} IN ACCESS SHARE MODE; SELECT 1;"
+    )
+    .unwrap();
+    assert_eq!(
+        BufReader::new(holder.stdout.take().unwrap())
+            .lines()
+            .next()
+            .unwrap()
+            .unwrap(),
+        "1"
+    );
+    let err = attempt();
+    assert_eq!(err.sqlstate(), Some("42501"));
+    assert!(err.to_string().contains("55P03"), "{err}");
+    drop(input);
+    assert!(holder.wait().unwrap().success());
+    assert_eq!(state(), initial);
+    assert_dirty();
+    assert_eq!(attempt().sqlstate(), Some("23505"));
+    assert_eq!(state(), "");
+    sql(
+        db,
         &format!(
             "ALTER TABLE {evidence} ADD FOREIGN KEY(version) REFERENCES {HISTORY}(version); REVOKE DELETE ON {HISTORY} FROM fixture_owner"
         ),
