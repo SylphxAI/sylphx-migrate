@@ -393,13 +393,13 @@ dependencies = [
 
 [[package]]
 name = "sylphx-pg-error"
-version = "0.2.2"
-source = "git+https://github.com/SylphxAI/sylphx-pg-foundation.git?rev=0362b5151ae56e671d2a5437de2e526ee973d95c#0362b5151ae56e671d2a5437de2e526ee973d95c"
+version = "0.3.0"
+source = "git+https://github.com/SylphxAI/sylphx-pg-foundation.git?rev=268889385b28ebd726a7bf372fdd71d0458c40eb#268889385b28ebd726a7bf372fdd71d0458c40eb"
 
 [[package]]
 name = "sylphx-pgwire"
-version = "0.2.2"
-source = "git+https://github.com/SylphxAI/sylphx-pg-foundation.git?rev=0362b5151ae56e671d2a5437de2e526ee973d95c#0362b5151ae56e671d2a5437de2e526ee973d95c"
+version = "0.3.0"
+source = "git+https://github.com/SylphxAI/sylphx-pg-foundation.git?rev=268889385b28ebd726a7bf372fdd71d0458c40eb#268889385b28ebd726a7bf372fdd71d0458c40eb"
 dependencies = [
  "base64",
  "hmac",
@@ -414,8 +414,8 @@ dependencies = [
 
 [[package]]
 name = "sylphx-sql"
-version = "0.2.2"
-source = "git+https://github.com/SylphxAI/sylphx-pg-foundation.git?rev=0362b5151ae56e671d2a5437de2e526ee973d95c#0362b5151ae56e671d2a5437de2e526ee973d95c"
+version = "0.3.0"
+source = "git+https://github.com/SylphxAI/sylphx-pg-foundation.git?rev=268889385b28ebd726a7bf372fdd71d0458c40eb#268889385b28ebd726a7bf372fdd71d0458c40eb"
 dependencies = [
  "sylphx-pg-error",
 ]
