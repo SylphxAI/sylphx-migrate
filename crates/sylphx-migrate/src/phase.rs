@@ -69,7 +69,7 @@ pub(crate) fn classify_file_with_versions(
     versions: VersionMode,
 ) -> Result<Option<MigrationPhase>, PlanningError> {
     if file.legacy_autocommit().is_some() {
-        return Ok(None);
+        return Ok(reviewed_phase(&file.sql));
     }
     let statements = parse_file_with_versions(file, versions)?;
     inspect_phase_with_versions(file, &statements, policy, versions)
@@ -165,6 +165,16 @@ fn inspect_phase(
 #[path = "phase_report.rs"]
 mod report;
 pub use report::*;
+
+// A historical waiver covers SQL findings, not permission to run before drain.
+// Preserve the unmarked historical phase (None) for legacy execution evidence.
+pub(crate) fn reviewed_phase(sql: &str) -> Option<MigrationPhase> {
+    (has_contract_phase_header(sql)
+        || sql
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("-- sylphx:contract")))
+    .then_some(MigrationPhase::Contract)
+}
 
 // Track every action, including expand actions within a contract ALTER TABLE.
 struct FirstContract {

@@ -136,7 +136,7 @@ fn plan_file<'a>(
     if let Some(autocommit) = file.legacy_autocommit() {
         let statements = legacy_sources(file, autocommit)?;
         return Ok((
-            None,
+            crate::phase::reviewed_phase(&file.sql),
             vec![ExecutionUnit {
                 version: file.version,
                 mode: if autocommit {

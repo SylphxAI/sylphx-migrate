@@ -214,3 +214,41 @@ fn lint_refuses_audit_input_and_invalid_phase_options() {
         mcp(json!({"dir":".","phase":"expand","allow_contract":true}))
     );
 }
+
+#[test]
+fn reviewed_contract_is_not_an_expand_waiver() {
+    use sylphx_migrate::PlanningError;
+    let policy = ExecutionPolicy::default();
+    for marker in ["-- sylphx:contract", "-- migrate:phase contract"] {
+        let sql = format!("{marker}\nDROP TABLE obsolete;");
+        let mut file = MigrationFile::parse(NAME, &sql, &NativeSha256).unwrap();
+        let pins = json!([{"file":NAME,"sha256":format!("{:x}",Sha256::digest(&sql)),"findings":[{"line":2,"rule_id":"MIG105"}],"justification":"reviewed after drain"}]);
+        LegacyLintBaseline::from_json_bytes(pins.to_string().as_bytes())
+            .unwrap()
+            .verify([(NAME, &mut file)])
+            .unwrap();
+        let files = [file];
+        assert!(matches!(
+            ReleaseSafety::default().plan(&files, &[], &policy),
+            Err(PlanningError::ContractNotAllowed { .. })
+        ));
+        let plan = |phase| {
+            ReleaseSafety {
+                phase_filter: Some(phase),
+                ..Default::default()
+            }
+            .plan(&files, &[], &policy)
+            .unwrap()
+        };
+        assert!(plan(ReleasePhase::Expand).pending.is_empty());
+        let contract = plan(ReleasePhase::Contract);
+        assert_eq!(contract.pending, files);
+        assert_eq!(contract.release_phase, Some(ReleasePhase::Contract));
+        assert_eq!(
+            sylphx_migrate::plan_release_execution(&contract, &policy)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

@@ -115,7 +115,8 @@ impl ReleaseSafety {
                             if file_phase == Some(ReleasePhase::Contract) {
                                 pending.push(file.clone());
                             } else if require_expand_applied_for_contract
-                                && file_phase == Some(ReleasePhase::Expand)
+                                && (file_phase == Some(ReleasePhase::Expand)
+                                    || file.legacy_autocommit().is_some())
                             {
                                 return Err(PlanningError::SafetyGate {
                                     version: file.version,
@@ -148,10 +149,11 @@ impl ReleaseSafety {
         plan.pending
             .iter()
             .map(|file| {
-                if file.legacy_autocommit().is_some() {
-                    return Ok(FileAdmission::default());
-                }
-                let admitted = inspect(versions, file, &self.lint_options)?;
+                let admitted = if file.legacy_autocommit().is_some() {
+                    FileAdmission::default()
+                } else {
+                    inspect(versions, file, &self.lint_options)?
+                };
                 let phase = classify_file_with_versions(file, &policy.phases, versions)?;
                 if phase == Some(ReleasePhase::Contract) && !contract_authorized {
                     return Err(PlanningError::ContractNotAllowed {
@@ -166,6 +168,33 @@ impl ReleaseSafety {
 
 #[cfg(test)]
 mod sequential_tests {
+    #[test]
+    fn execution_waits_for_reviewed_expand_before_contract() {
+        let mut file = crate::MigrationFile::parse(
+            "202703010001_seed.sql",
+            "CREATE TABLE demo (id bigint);",
+            &crate::directory::NativeSha256,
+        )
+        .unwrap();
+        file.pin_legacy_sql(file.checksum, false).unwrap();
+        let safety = ReleaseSafety {
+            phase_filter: Some(ReleasePhase::Contract),
+            ..Default::default()
+        };
+        assert!(matches!(
+            safety.prepare_with_mode(
+                &[file],
+                &[],
+                &ExecutionPolicy::default(),
+                true,
+                VersionMode::Strict
+            ),
+            Err(PlanningError::SafetyGate {
+                rule: EXPAND_BEFORE_CONTRACT,
+                ..
+            })
+        ));
+    }
     use super::*;
     use crate::{
         ContentHash, HistoryOrigin, MigrateError,
