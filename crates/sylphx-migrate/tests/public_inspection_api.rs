@@ -245,3 +245,28 @@ fn contract_operation_labels() {
         assert_eq!(hit.kind, expected, "{sql}");
     }
 }
+
+#[test]
+fn reviewed_directives_are_not_ast_or_authorization_evidence() {
+    for (sql, header, marked) in [
+        (
+            "-- comment\r\n-- migrate:phase contract\nDROP TABLE old;",
+            true,
+            true,
+        ),
+        ("SELECT 1;\n-- migrate:phase contract", false, false),
+        ("-- migrate:phase expand", false, false),
+        ("-- migrate:phase contract extra", false, false),
+        ("SELECT 1;\n  -- SYLPHX:CONTRACT ", false, true),
+        ("-- sylphx:contract extra", false, false),
+        ("DO $$\n-- sylphx:contract\n$$;", false, true),
+        ("DROP TABLE old;", false, false),
+    ] {
+        assert_eq!(has_contract_phase_header(sql), header, "{sql}");
+        assert_eq!(
+            reviewed_phase(sql),
+            marked.then_some(MigrationPhase::Contract),
+            "{sql}"
+        );
+    }
+}

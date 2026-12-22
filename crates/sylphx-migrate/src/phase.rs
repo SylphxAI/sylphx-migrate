@@ -166,9 +166,12 @@ fn inspect_phase(
 mod report;
 pub use report::*;
 
-// A historical waiver covers SQL findings, not permission to run before drain.
-// Preserve the unmarked historical phase (None) for legacy execution evidence.
-pub(crate) fn reviewed_phase(sql: &str) -> Option<MigrationPhase> {
+/// Scheduling evidence for checksum-reviewed history only. Recognizes an exact
+/// `-- sylphx:contract` line (case insensitive, anywhere, even in a body) or
+/// the initial `-- migrate:phase contract` header. `None` means unmarked, not
+/// safe to expand. Does not verify a pin, classify SQL or authorize execution.
+#[must_use]
+pub fn reviewed_phase(sql: &str) -> Option<MigrationPhase> {
     (has_contract_phase_header(sql)
         || sql
             .lines()
