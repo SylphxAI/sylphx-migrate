@@ -11,18 +11,20 @@ use std::{
 
 use sylphx_migrate::{
     AuditOptions, DiffPhase, JsonValue, LegacyTable, LiveMigrateError, LiveMigrator, LiveTransport,
-    MigrateError, MigrationPlan, PlanningError, ProveTarget, ReleasePhase, ShadowProveRequest,
-    audit_migration_dir, audit_migration_sql, compile_diff_online_plans,
-    declared_concurrent_index_statement_timeout_ms, diff_schema, load_drizzle_dir, load_prisma_dir,
-    prove_migration_on_datad, prove_migration_on_datad_binary, prove_migration_on_wire,
-    render_mcp_tools_json, serve_mcp_stdio, split_sql_statements,
+    MigrationPlan, ProveTarget, ShadowProveRequest, audit_migration_dir, audit_migration_sql,
+    compile_diff_online_plans, declared_concurrent_index_statement_timeout_ms, diff_schema,
+    load_drizzle_dir, load_prisma_dir, prove_migration_on_datad, prove_migration_on_datad_binary,
+    prove_migration_on_wire, render_mcp_tools_json, serve_mcp_stdio, split_sql_statements,
 };
 
 use args::{
     Action, AuditCliOptions, DiffOptions, JournalImportCliOptions, OnlinePlanOptions, Options,
     ProveOptions, Request,
 };
-use files::{Files, NativeSha256, read_schema_spec, read_schema_sql_text};
+use files::{read_schema_spec, read_schema_sql_text};
+use sylphx_migrate::directory::{
+    Digests, NativeSha256, Selection, file_error, lint_json, phase, planning_error,
+};
 
 /// `plan` found an empty, migrator-owned `_sylphx_migrate` schema.
 const NOT_BOOTSTRAPPED: u8 = 3;
@@ -80,7 +82,15 @@ pub(super) const USAGE: &str = concat!(
 );
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
-    match Request::parse(args).map_err(|e| format!("{e}\n{USAGE}"))? {
+    let args: Vec<_> = args.collect();
+    let json_lint =
+        args.first().is_some_and(|arg| arg == "lint") && args.iter().any(|arg| arg == "--json");
+    let request = match Request::parse(args.into_iter()) {
+        Ok(request) => request,
+        Err(error) if json_lint => return print_lint(Err(error), true),
+        Err(error) => return Err(format!("{error}\n{USAGE}")),
+    };
+    match request {
         Request::Help => println!("{USAGE}"),
         Request::Version => println!("sylphx-migrate {}", env!("CARGO_PKG_VERSION")),
         Request::McpTools => println!("{}", render_mcp_tools_json()),
@@ -167,22 +177,22 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
         baseline,
         through,
     } = options;
-    let mut files = Files::read(dir, *action, *allow_legacy_sequential_versions)?;
-    if let Some(path) = baseline {
-        files.verify_baseline(path)?;
-    }
-    files.filter_ceiling(*before, *through)?;
-    let migrations = &files.migrations;
-    let Some(target) = target else {
-        let plan = if *allow_legacy_sequential_versions {
-            safety.plan_with_legacy_sequential_versions(migrations, &[], policy)
-        } else {
-            safety.plan(migrations, &[], policy)
-        }
-        .map_err(planning_error)?;
-        print_lint(&plan, *json);
-        return Ok(ExitCode::SUCCESS);
+    let selection = Selection {
+        dir,
+        baseline: baseline.as_deref(),
+        before: *before,
+        through: *through,
+        allow_sequential: *allow_legacy_sequential_versions,
     };
+    let Some(target) = target else {
+        return print_lint(selection.lint(safety, policy), *json);
+    };
+    let files = selection.load(match action {
+        Action::ImportAtlas => Digests::Atlas,
+        Action::ImportSqlx => Digests::Sqlx,
+        _ => Digests::Native,
+    })?;
+    let migrations = &files.migrations;
     let (addr, tls, secret) = target.connect_options()?;
     let transport = transport(&tls, &secret);
     let max_decl_stmt_ms = migrations
@@ -303,42 +313,30 @@ fn migrate(options: &Options) -> Result<ExitCode, String> {
         .map_err(|error| live_error(&error))
 }
 
-fn print_lint(plan: &MigrationPlan, json: bool) {
+fn print_lint(
+    result: Result<sylphx_migrate::directory::LintReport, String>,
+    json: bool,
+) -> Result<ExitCode, String> {
     if json {
-        let mut root = JsonValue::object();
-        root.insert("action".into(), JsonValue::String("lint".into()));
-        root.insert("clean".into(), JsonValue::Bool(true));
-        root.insert(
-            "migrations".into(),
-            JsonValue::Uint(plan.pending.len() as u64),
-        );
-        root.insert("units".into(), JsonValue::Uint(plan.pending.len() as u64));
-        root.insert(
-            "release_phase".into(),
-            JsonValue::String(phase(plan.release_phase).into()),
-        );
-        root.insert(
-            "versions".into(),
-            JsonValue::Array(
-                plan.pending
-                    .iter()
-                    .map(|file| JsonValue::String(file.version.to_string()))
-                    .collect(),
-            ),
-        );
-        println!("{}", JsonValue::Object(root).to_pretty_string());
-    } else {
-        println!(
-            "lint: clean; migrations={} units={} release_phase={}",
-            plan.pending.len(),
-            plan.pending.len(),
-            phase(plan.release_phase)
-        );
-        println!(
-            "versions: {}",
-            versions(plan.pending.iter().map(|file| file.version))
-        );
+        println!("{}", lint_json(&result));
+        return Ok(if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
+    let sylphx_migrate::directory::LintReport { plan, units } = result?;
+    println!(
+        "lint: clean; migrations={} units={} release_phase={}",
+        plan.pending.len(),
+        units,
+        phase(plan.release_phase)
+    );
+    println!(
+        "versions: {}",
+        versions(plan.pending.iter().map(|file| file.version))
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_plan(plan: &MigrationPlan, bootstrapped: bool, json: bool) {
@@ -395,14 +393,6 @@ fn print_import(report: sylphx_migrate::LegacyTakeoverReport) {
     );
 }
 
-fn phase(phase: Option<ReleasePhase>) -> &'static str {
-    match phase {
-        Some(ReleasePhase::Expand) => "expand",
-        Some(ReleasePhase::Contract) => "contract",
-        None => "none",
-    }
-}
-
 fn versions(items: impl Iterator<Item = NonZeroU64>) -> String {
     let list = items
         .map(|version| version.to_string())
@@ -423,28 +413,6 @@ fn live_error(error: &LiveMigrateError) -> String {
                 "{operation}migration writer release not confirmed: {}",
                 live_error(cleanup)
             )
-        }
-        _ => error.to_string(),
-    }
-}
-
-fn planning_error(error: PlanningError) -> String {
-    match error {
-        PlanningError::Migration(error) => file_error(error),
-        _ => error.to_string(),
-    }
-}
-
-fn file_error(error: MigrateError) -> String {
-    match error {
-        MigrateError::InvalidFilename { .. } => {
-            "invalid migration filename; expected an 8-, 12-, or 14-digit version followed by _slug.sql".into()
-        }
-        MigrateError::EmptySql { .. } => format!("MIG002: {error}"),
-        MigrateError::SqlParse { .. } => "cannot parse migration SQL".into(),
-        MigrateError::InvalidSqlSetting { .. } => "invalid migration timeout setting".into(),
-        MigrateError::ChecksumMismatch { version, .. } => {
-            format!("checksum mismatch for migration {version}")
         }
         _ => error.to_string(),
     }

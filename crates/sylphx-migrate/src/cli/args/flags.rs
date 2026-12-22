@@ -139,41 +139,10 @@ pub(super) fn parse_policy(flags: &mut Flags) -> Result<ExecutionPolicy, String>
 }
 
 pub(super) fn parse_release_safety(flags: &mut Flags) -> Result<ReleaseSafety, String> {
-    let allow_contract = flags.remove("--allow-contract").is_some();
-    let phase_filter = match optional_utf8(flags, "--phase")?.as_deref() {
-        None => None,
-        Some("expand") => {
-            if allow_contract {
-                return Err("--phase expand cannot be combined with --allow-contract".into());
-            }
-            Some(ReleasePhase::Expand)
-        }
-        Some("contract") => Some(ReleasePhase::Contract),
-        Some(other) => {
-            return Err(format!(
-                "unsupported --phase '{other}'; expected expand or contract"
-            ));
-        }
-    };
-    Ok(ReleaseSafety {
-        allow_contract: allow_contract || phase_filter == Some(ReleasePhase::Contract),
-        phase_filter,
-        ..ReleaseSafety::default()
-    })
-}
-
-pub(super) fn parse_version(
-    raw: &str,
-    flag: &str,
-    allow_sequential: bool,
-) -> Result<NonZeroU64, String> {
-    MigrationFile::parse_version_prefix(raw, allow_sequential).ok_or_else(|| {
-        if allow_sequential {
-            format!("{flag} requires a positive 1–7 digit SQLx ID or an 8-, 12-, or 14-digit migration version")
-        } else {
-            format!("{flag} requires an 8-, 12-, or 14-digit migration version")
-        }
-    })
+    release_safety(
+        optional_utf8(flags, "--phase")?.as_deref(),
+        flags.remove("--allow-contract").is_some(),
+    )
 }
 
 pub(super) fn parse_bounded_u64(

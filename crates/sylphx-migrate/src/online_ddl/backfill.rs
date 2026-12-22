@@ -1,6 +1,6 @@
 use std::{thread, time::Duration};
 
-use sylphx_pgwire::TxStatus::{Idle, InTransaction};
+use sylphx_pgwire::TxStatus::InTransaction;
 
 use crate::{
     dialect::{DatabaseDialect, PostgresDialect},
@@ -9,7 +9,7 @@ use crate::{
 
 use super::{
     JOBS_TABLE, OnlineDdlError, OnlineDdlOp, OnlineDdlPlan, OnlineDdlReport, OnlineDdlStage,
-    ensure_jobs_table, persist_stage, read_job, sql_escape,
+    ensure_jobs_table, persist_stage, read_job, run_transaction, sql_escape,
 };
 
 pub(super) fn execute_backfill_batches(
@@ -29,7 +29,9 @@ pub(super) fn execute_backfill_batches(
             detail: "missing ChunkedBackfill step".into(),
         })?;
     if step.sql.is_empty() {
-        persist_stage(conn, plan, OnlineDdlStage::Validate, Idle)?;
+        run_transaction(conn, |conn| {
+            persist_stage(conn, plan, OnlineDdlStage::Validate, InTransaction)
+        })?;
         return Ok((0, true));
     }
 
@@ -63,56 +65,60 @@ pub(super) fn execute_backfill_batches(
             "SELECT {key_expr} FROM {qtable}{cursor_pred} ORDER BY {cmp_col} LIMIT {}",
             plan.config.batch_size
         );
-        conn.command("BEGIN", InTransaction, "BEGIN")?;
-        let batch_rows = conn.query(&select_sql, InTransaction)?;
-        if batch_rows.rows.is_empty() {
-            persist_stage(conn, plan, OnlineDdlStage::Validate, InTransaction)?;
-            conn.command("COMMIT", Idle, "COMMIT")?;
-            return Ok((batches, true));
-        }
-
-        let mut keys = Vec::with_capacity(batch_rows.rows.len());
-        let mut last_key = "";
-        for row in &batch_rows.rows {
-            let Some(Some(bytes)) = row.first() else {
-                conn.command("ROLLBACK", Idle, "ROLLBACK")?;
-                return Err(OnlineDdlError::CorruptJobState {
-                    detail: "NULL key returned during chunked backfill".into(),
-                });
-            };
-            let raw = std::str::from_utf8(bytes).map_err(|_| OnlineDdlError::CorruptJobState {
-                detail: "non-UTF-8 key during backfill".into(),
-            })?;
-            last_key = raw;
-            if plan.primary_key_column.is_some() {
-                if plan.pk_is_integer {
-                    keys.push(raw.to_owned());
-                } else {
-                    keys.push(format!("'{}'", sql_escape(raw)));
-                }
-            } else {
-                keys.push(format!("'{}'::tid", sql_escape(raw)));
+        let checkpoint = run_transaction(conn, |conn| {
+            let batch_rows = conn.query(&select_sql, InTransaction)?;
+            if batch_rows.rows.is_empty() {
+                persist_stage(conn, plan, OnlineDdlStage::Validate, InTransaction)?;
+                return Ok(None);
             }
-        }
-        let batch_update = format!(
-            "{set_clause} WHERE {cmp_col} IN ({}) AND ({where_clause})",
-            keys.join(", ")
-        );
-        let updated = conn.query(&batch_update, InTransaction)?;
-        let affected = parse_update_count(&updated.tag);
-        *rows_backfilled = rows_backfilled.saturating_add(affected);
-        conn.command(
-            &format!(
-                "UPDATE {JOBS_TABLE} SET cursor = '{}', rows_backfilled = {} WHERE job_id = '{}'",
-                sql_escape(last_key),
-                *rows_backfilled,
-                sql_escape(&plan.job_id)
-            ),
-            InTransaction,
-            "UPDATE 1",
-        )?;
-        conn.command("COMMIT", Idle, "COMMIT")?;
-        *cursor = Some(last_key.to_owned());
+
+            let mut keys = Vec::with_capacity(batch_rows.rows.len());
+            let mut last_key = "";
+            for row in &batch_rows.rows {
+                let Some(Some(bytes)) = row.first() else {
+                    return Err(OnlineDdlError::CorruptJobState {
+                        detail: "NULL key returned during chunked backfill".into(),
+                    });
+                };
+                let raw =
+                    std::str::from_utf8(bytes).map_err(|_| OnlineDdlError::CorruptJobState {
+                        detail: "non-UTF-8 key during backfill".into(),
+                    })?;
+                last_key = raw;
+                if plan.primary_key_column.is_some() {
+                    if plan.pk_is_integer {
+                        keys.push(raw.to_owned());
+                    } else {
+                        keys.push(format!("'{}'", sql_escape(raw)));
+                    }
+                } else {
+                    keys.push(format!("'{}'::tid", sql_escape(raw)));
+                }
+            }
+            let batch_update = format!(
+                "{set_clause} WHERE {cmp_col} IN ({}) AND ({where_clause})",
+                keys.join(", ")
+            );
+            let updated = conn.query(&batch_update, InTransaction)?;
+            let affected = parse_update_count(&updated.tag);
+            let total = rows_backfilled.saturating_add(affected);
+            conn.command(
+                &format!(
+                    "UPDATE {JOBS_TABLE} SET cursor = '{}', rows_backfilled = {} WHERE job_id = '{}'",
+                    sql_escape(last_key),
+                    total,
+                    sql_escape(&plan.job_id)
+                ),
+                InTransaction,
+                "UPDATE 1",
+            )?;
+            Ok(Some((last_key.to_owned(), total)))
+        })?;
+        let Some((last_key, total)) = checkpoint else {
+            return Ok((batches, true));
+        };
+        *rows_backfilled = total;
+        *cursor = Some(last_key);
         batches += 1;
 
         if pause_after_one_batch {
@@ -139,60 +145,61 @@ pub(super) fn abort_job(
     }
     let pg = PostgresDialect;
     let qtable = pg.qualify(&plan.table);
-    conn.command("BEGIN", InTransaction, "BEGIN")?;
-    conn.command(
-        &format!("LOCK TABLE {qtable} IN ACCESS EXCLUSIVE MODE NOWAIT"),
-        InTransaction,
-        "LOCK TABLE",
-    )?;
-    for trg in &plan.trigger_names {
-        conn.query(
-            &format!("DROP TRIGGER IF EXISTS {trg} ON {qtable}"),
+    run_transaction(conn, |conn| {
+        conn.command(
+            &format!("LOCK TABLE {qtable} IN ACCESS EXCLUSIVE MODE NOWAIT"),
             InTransaction,
+            "LOCK TABLE",
         )?;
-    }
-    for f in &plan.function_names {
-        conn.query(&format!("DROP FUNCTION IF EXISTS {f}()"), InTransaction)?;
-    }
-    match &plan.operation {
-        OnlineDdlOp::AlterColumnType { .. } | OnlineDdlOp::RenameColumn { .. } => {
-            if let Some(shadow) = &plan.shadow_column {
-                conn.query(
-                    &format!(
-                        "ALTER TABLE {qtable} DROP COLUMN IF EXISTS {}",
-                        pg.quote_ident(shadow)
-                    ),
-                    InTransaction,
-                )?;
-            }
-            let short = plan.job_id.strip_prefix("sm_").unwrap_or(&plan.job_id);
+        for trg in &plan.trigger_names {
             conn.query(
-                &format!("ALTER TABLE {qtable} DROP CONSTRAINT IF EXISTS _sm_nn_{short}"),
+                &format!("DROP TRIGGER IF EXISTS {trg} ON {qtable}"),
                 InTransaction,
             )?;
         }
-        OnlineDdlOp::SetNotNull { .. } | OnlineDdlOp::AddConstraint { .. } => {
-            if let Some(ck) = &plan.retired_artifact {
+        for f in &plan.function_names {
+            conn.query(&format!("DROP FUNCTION IF EXISTS {f}()"), InTransaction)?;
+        }
+        match &plan.operation {
+            OnlineDdlOp::AlterColumnType { .. } | OnlineDdlOp::RenameColumn { .. } => {
+                if let Some(shadow) = &plan.shadow_column {
+                    conn.query(
+                        &format!(
+                            "ALTER TABLE {qtable} DROP COLUMN IF EXISTS {}",
+                            pg.quote_ident(shadow)
+                        ),
+                        InTransaction,
+                    )?;
+                }
+                let short = plan.job_id.strip_prefix("sm_").unwrap_or(&plan.job_id);
                 conn.query(
-                    &format!(
-                        "ALTER TABLE {qtable} DROP CONSTRAINT IF EXISTS {}",
-                        pg.quote_ident(ck)
-                    ),
+                    &format!("ALTER TABLE {qtable} DROP CONSTRAINT IF EXISTS _sm_nn_{short}"),
                     InTransaction,
                 )?;
             }
+            OnlineDdlOp::SetNotNull { .. } | OnlineDdlOp::AddConstraint { .. } => {
+                if let Some(ck) = &plan.retired_artifact {
+                    conn.query(
+                        &format!(
+                            "ALTER TABLE {qtable} DROP CONSTRAINT IF EXISTS {}",
+                            pg.quote_ident(ck)
+                        ),
+                        InTransaction,
+                    )?;
+                }
+            }
         }
-    }
-    conn.command(
-        &format!(
-            "UPDATE {JOBS_TABLE} SET stage = '{}', aborted = true WHERE job_id = '{}'",
-            OnlineDdlStage::Aborted.as_str(),
-            sql_escape(&plan.job_id)
-        ),
-        InTransaction,
-        "UPDATE 1",
-    )?;
-    conn.command("COMMIT", Idle, "COMMIT")?;
+        conn.command(
+            &format!(
+                "UPDATE {JOBS_TABLE} SET stage = '{}', aborted = true WHERE job_id = '{}'",
+                OnlineDdlStage::Aborted.as_str(),
+                sql_escape(&plan.job_id)
+            ),
+            InTransaction,
+            "UPDATE 1",
+        )?;
+        Ok(())
+    })?;
     Ok(OnlineDdlReport {
         job_id: plan.job_id.clone(),
         resumed_from_stage: Some(job.stage),

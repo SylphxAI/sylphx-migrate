@@ -3,8 +3,9 @@ use std::{
 };
 
 use sylphx_migrate::{
-    DialectKind, ExecutionPolicy, ExecutionRoles, LegacyTable, MigrationFile, OnlineDdlConfig,
-    ReleasePhase, ReleaseSafety, RuntimeRoles,
+    DialectKind, ExecutionPolicy, ExecutionRoles, LegacyTable, OnlineDdlConfig, ReleaseSafety,
+    RuntimeRoles,
+    directory::{parse_version, release_safety},
 };
 
 use super::cdc::CdcFollowOptions;
