@@ -10,7 +10,7 @@ import tomllib
 
 lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
 crates_io = "registry+https://github.com/rust-lang/crates.io-index"
-rev = "268889385b28ebd726a7bf372fdd71d0458c40eb"
+rev = "a3f2714f727b19dbef6db31c5488e31f09b50b4c"
 foundation = f"git+https://github.com/SylphxAI/sylphx-pg-foundation.git?rev={rev}#{rev}"
 shared = {"sylphx-sql", "sylphx-pg-error", "sylphx-pgwire"}
 for pkg in lock["package"]:
