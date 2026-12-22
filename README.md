@@ -3,7 +3,7 @@
 Zero-lock-in, pure-Rust PostgreSQL schema migration engine, AST lock-safety linter, online zero-downtime DDL planner, shadow dry-run proof verifier, and native MCP stdio server.
 
 - **100% Apache-2.0 Open Source, Zero Vendor Lock-in:** Plain SQL files on disk. Connects over standard PostgreSQL Wire Protocol v3 (TLS 1.3 + SCRAM-SHA-256-PLUS) to **any** PostgreSQL 14–18 database (local Docker, AWS RDS, Neon, Supabase, CloudNativePG, self-hosted PG, or Sylphx Data). No Sylphx account, no API key, no proprietary HCL/DSL.
-- **Pure Rust (`#![forbid(unsafe_code)]`):** Single binary with zero C FFI (`libpq`), zero Go runtime, and 100% public `crates.io` permissive OSS dependencies.
+- **Pure Rust (`#![forbid(unsafe_code)]`):** Single binary with zero C FFI (`libpq`), zero Go runtime, and public permissive dependencies from crates.io and the pinned Sylphx PG foundation.
 - **Agent-Native First (CLI + Live MCP Stdio Server):** Deterministic `--json` output, clean exit codes, zero interactive prompts, and a built-in JSON-RPC 2.0 MCP server (`sylphx-migrate mcp`, protocol `2025-03-26`) for Claude Code, Codex, and Cursor.
 - **Pure-Rust PG Lock-Safety AST Linter (`audit`):** Powered by `sylphx-sql` — catches `SET NOT NULL` full table scans (`MIG110`), `ADD COLUMN ... NOT NULL` without constant `DEFAULT`, volatile column defaults (`MIG112`), `GENERATED ... STORED` rewrites (`MIG102`), non-concurrent index creation/deletion (`MIG104`/`MIG105`), table/column renames (`MIG111`), `ALTER COLUMN TYPE` rewrites (`MIG102`), `ADD PRIMARY KEY`/`UNIQUE` without `USING INDEX` (`MIG115`), `ADD FOREIGN KEY`/`CHECK` without `NOT VALID` (`MIG103`), `REINDEX`/`REFRESH MATERIALIZED VIEW` locks, `SET UNLOGGED`, `LOCK TABLE`/`TRUNCATE`/`CLUSTER`/`VACUUM FULL`, and schema type hygiene (`char(n)`, `timestamp`, `money`, 32-bit PKs).
 - **Online DDL Planning & Shadow Proof:** 6-stage Expand / Dual-Write / Batched Backfill / Validate / Atomic Swap / Contract planning (`online-plan`) and isolated shadow dry-run proofs emitting deterministic SHA-256 receipts (`prove`).
@@ -90,6 +90,8 @@ sylphx-migrate mcp
 Advertises 6 live-executable JSON-RPC 2.0 tools: `migrate_audit_sql`, `migrate_lint`, `migrate_diff`, `migrate_online_plan`, `migrate_prove`, and `migrate_import_preview`.
 
 ## Workspace Crates
+
+Shared crates live in [sylphx-pg](https://github.com/SylphxAI/sylphx-pg-foundation), pinned by commit:
 
 - `crates/sylphx-pg-error`: Pure-Rust PostgreSQL SQLSTATE & error types (`std`-only).
 - `crates/sylphx-sql`: Pure-Rust PostgreSQL SQL lexer & AST parser.
