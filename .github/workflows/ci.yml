@@ -35,7 +35,7 @@ jobs:
       contracts-cmd: bash scripts/ci-static.sh && bash scripts/ci-contracts.sh
       use-postgres: true
       chaos-cmd: bash scripts/ci-chaos.sh
-      e2e-cmd: bash scripts/ci-live-postgres-e2e.sh
+      e2e-cmd: bash scripts/ci-released-consumer.sh && bash scripts/ci-live-postgres-e2e.sh
       live-probe-cmd: ""
 
   # Top-level verdict publishes exact check name `ci-ok` required by rulesets

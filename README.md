@@ -132,3 +132,5 @@ Each `LedgerEntry` wraps a `RecordedRevision` and its optional evidence. Use
 `inspect_incomplete_index` with the original file for a read-only catalog probe.
 `LegacyLintBaseline::parse_bytes` or `from_file`, followed by `verify` on the
 complete set of basename/file pairs, shares the CLI's reviewed-pin checks.
+
+[Versioned compatibility results and package provenance](docs/compatibility.md)
