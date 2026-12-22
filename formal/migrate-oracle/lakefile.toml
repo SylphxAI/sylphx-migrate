@@ -1,0 +1,11 @@
+name = "migrate-oracle"
+version = "0.1.0"
+defaultTargets = ["Proofs", "migrate-oracle"]
+
+[[lean_lib]]
+name = "Proofs"
+roots = ["Kernel", "Proofs"]
+
+[[lean_exe]]
+name = "migrate-oracle"
+root = "OracleMain"

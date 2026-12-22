@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "entries": [
     {
       "path": "crates/sylphx-migrate/tests/ledger_api.rs",

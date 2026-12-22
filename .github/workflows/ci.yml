@@ -14,25 +14,27 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
-  pull-requests: read
-  checks: read
-  actions: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   gates:
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      actions: read
     if: ${{ github.repository_id == '1504386779' && github.event.repository.visibility == 'public' }}
     uses: SylphxAI/.github/.github/workflows/standard-ci.yml@main
     with:
       conformance-mode: enforce
-      static-cmd: bash scripts/ci-static.sh
-      formal-cmd: ""
-      contracts-cmd: bash scripts/ci-contracts.sh
-      chaos-cmd: ""
+      static-cmd: ""
+      formal-cmd: bash formal/migrate-oracle/verify.sh
+      contracts-cmd: bash scripts/ci-static.sh && bash scripts/ci-contracts.sh
+      use-postgres: true
+      chaos-cmd: bash scripts/ci-chaos.sh
       e2e-cmd: bash scripts/ci-live-postgres-e2e.sh
       live-probe-cmd: ""
 

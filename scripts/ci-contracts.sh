@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+bash scripts/ci-roles.sh
 cargo test --workspace
 
 rustup target add x86_64-unknown-linux-musl >/dev/null
