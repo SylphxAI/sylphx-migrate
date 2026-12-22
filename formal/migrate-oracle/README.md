@@ -3,6 +3,7 @@
 Run ./formal/migrate-oracle/verify.sh from the repository root. Requires
 Python 3.11+, Cargo and Lean 4.37.1 (automatic checksum-pinned installation
 on Linux x86-64 if unavailable). No third-party Lake packages.
+Proofs.lean checks eight theorems; verify.sh audits the axioms of each.
 
 Kernel.lean models plan_migrations on unique valid strict filenames and
 six history origins. Digests are opaque. The planner does not hash SQL or

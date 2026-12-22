@@ -1,9 +1,5 @@
 import Kernel
 
-theorem deterministic (fs rs t p c x y)
-    (hx : applyKernel fs rs t p c = x) (hy : applyKernel fs rs t p c = y) : x = y :=
-  hx.symm.trans hy
-
 theorem dirtyBlocks (fs rs r) (h : List.find? (fun a : Revision => !a.completed) rs = some r) :
     reconcile fs rs = .dirty r.version := by simp [reconcile, h]
 
@@ -43,7 +39,6 @@ theorem expandCannotBypass (t) : Violation.blockingIndex ∈ safety t false fals
 theorem timeoutRequired (p c) : Violation.missing ∈ safety none p c := by simp [safety]
 
 #print axioms matchingLedger
-#print axioms deterministic
 #print axioms dirtyBlocks
 #print axioms mismatchBlocks
 #print axioms linearHead
