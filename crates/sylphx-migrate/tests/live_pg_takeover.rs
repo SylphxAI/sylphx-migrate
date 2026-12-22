@@ -8,6 +8,9 @@ use sylphx_migrate::{
     ReleaseSafety,
 };
 
+#[path = "live_pg/claims.rs"]
+mod claims;
+
 struct Hasher;
 impl ContentHasher for Hasher {
     fn hash(&self, bytes: &[u8]) -> ContentHash {
@@ -83,6 +86,7 @@ fn recover_dead_writer_and_three_index_states() {
         &format!("INSERT INTO {LOCK} (slot,owner) VALUES (1,'manual')"),
     );
     assert!(matches!(apply(&files), Err(Error::WriterLockContention)));
+    claims::check_exclusion(db, || apply(&files).unwrap_err());
     // The psql backend exits, leaving a fully attributed but stale claim.
     sql(
         db,
@@ -232,6 +236,10 @@ fn readonly_evidence_does_not_block_aborted_index_cleanup() {
             "f"
         );
     }
+    claims::permanent_denial(db, evidence, || {
+        m.execute_release_checked(&files, &Hasher, &policy, &ReleaseSafety::default())
+            .unwrap_err()
+    });
 }
 
 #[test]
