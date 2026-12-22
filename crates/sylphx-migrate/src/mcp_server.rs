@@ -210,9 +210,63 @@ pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LintArguments {
+    dir: String,
+    legacy_lint_baseline: Option<String>,
+    #[serde(default)]
+    allow_legacy_sequential_versions: bool,
+    before: Option<String>,
+    through: Option<String>,
+    phase: Option<String>,
+    #[serde(default)]
+    allow_contract: bool,
+    lock_timeout_ms: Option<u64>,
+    statement_timeout_ms: Option<u64>,
+}
+
+fn lint_directory(args: &Value) -> Result<crate::directory::LintReport, String> {
+    use crate::directory::{Selection, parse_version, release_safety};
+    let object = args.as_object().ok_or("expected lint argument object")?;
+    if object.values().any(Value::is_null) {
+        return Err("lint arguments must not be null".into());
+    }
+    let input: LintArguments =
+        serde::Deserialize::deserialize(args).map_err(|e: serde_json::Error| e.to_string())?;
+    let safety = release_safety(input.phase.as_deref(), input.allow_contract)?;
+    let defaults = ExecutionPolicy::default();
+    let policy = ExecutionPolicy {
+        max_lock_timeout_ms: input
+            .lock_timeout_ms
+            .unwrap_or(defaults.max_lock_timeout_ms),
+        max_statement_timeout_ms: input
+            .statement_timeout_ms
+            .unwrap_or(defaults.max_statement_timeout_ms),
+        ..defaults
+    };
+    let allow_sequential = input.allow_legacy_sequential_versions;
+    let ceiling = |raw: Option<&str>, flag: &str| {
+        raw.map(|s| parse_version(s, flag, allow_sequential))
+            .transpose()
+    };
+    Selection {
+        dir: Path::new(&input.dir),
+        baseline: input.legacy_lint_baseline.as_deref().map(Path::new),
+        allow_sequential,
+        before: ceiling(input.before.as_deref(), "--before")?,
+        through: ceiling(input.through.as_deref(), "--through")?,
+    }
+    .lint(&safety, &policy)
+}
+
 fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
     match name {
-        "migrate_audit_sql" | "migrate_lint" => {
+        "migrate_lint" => {
+            let result = lint_directory(args);
+            (result.is_err(), crate::directory::lint_json(&result))
+        }
+        "migrate_audit_sql" => {
             let strict = args
                 .get("strict_advisories")
                 .and_then(Value::as_bool)

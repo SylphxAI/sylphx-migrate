@@ -23,10 +23,14 @@ use crate::{
     plan_release_execution,
 };
 
+mod cow;
+mod plans;
+
 const SHADOW_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum ShadowServerGuard {
     Subprocess(subprocess::SubprocessDatad),
+    Cow(cow::Branch),
     External,
 }
 
@@ -34,6 +38,7 @@ impl ShadowServerGuard {
     fn shutdown(&mut self) {
         match self {
             Self::Subprocess(child) => child.shutdown(),
+            Self::Cow(_branch) => {} // Branch owns shutdown via Drop.
             Self::External => {}
         }
     }
@@ -582,7 +587,8 @@ pub struct ShadowProveRequest<'a> {
     pub current_schema_sql: Option<&'a str>,
     /// Optional fixture seed SQL (e.g. `INSERT INTO ...`) loaded before running the migration.
     pub seed_sql: Option<&'a str>,
-    /// Optional workload probe SQL queries (`SELECT ...` / `EXPLAIN ...`) executed after migration.
+    /// Plain EXPLAIN SELECT probes (all SELECT probes for CoW) must plan before and
+    /// after migration. New sequential scans or >2x total cost fail the receipt.
     pub probes: &'a [String],
     /// Bounded lock and statement timeout policy.
     pub policy: ExecutionPolicy,
@@ -654,6 +660,10 @@ pub struct ShadowProbeResult {
     pub rows: Vec<Vec<Option<String>>>,
     /// Captured `EXPLAIN` plan lines (when query supports `EXPLAIN`).
     pub explain_plan: Vec<String>,
+    /// Pre-migration EXPLAIN JSON for gated probes.
+    pub baseline_plan: Option<String>,
+    /// Post-migration EXPLAIN JSON for gated probes.
+    pub candidate_plan: Option<String>,
     /// Measured probe execution time in microseconds (telemetry).
     pub duration_us: u64,
     /// SQLSTATE on failure.
@@ -683,6 +693,8 @@ impl ShadowProbeResult {
                 .collect::<Vec<_>>(),
         );
         insert(&mut obj, "explain_plan", self.explain_plan.clone());
+        insert(&mut obj, "baseline_plan", self.baseline_plan.as_deref());
+        insert(&mut obj, "candidate_plan", self.candidate_plan.as_deref());
         if include_timing {
             insert(&mut obj, "duration_us", self.duration_us);
         }
@@ -958,6 +970,19 @@ pub fn prove_migration_on_shadow(
     let mut session = driver.start_isolated(baseline_sql, request.seed_sql)?;
     let pre_catalog_digest = session.catalog_digest()?;
 
+    let baselines = request
+        .probes
+        .iter()
+        .map(|sql| {
+            let sql = sql.trim();
+            if !sql.is_empty() && (driver.name() == cow::DRIVER || plans::is_explain(sql)?) {
+                plans::capture(&mut *session, sql).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let mut unit_proofs = Vec::with_capacity(units.len());
     let mut all_passed = true;
 
@@ -1001,16 +1026,24 @@ pub fn prove_migration_on_shadow(
 
     let mut probe_results = Vec::with_capacity(request.probes.len());
     if all_passed {
-        for probe_sql in request.probes {
+        for (probe_sql, baseline_plan) in request.probes.iter().zip(baselines) {
             let p_start = Instant::now();
             let trimmed = probe_sql.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let is_explain = trimmed
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("explain"));
-            let res = session.execute(trimmed);
+            let is_explain = plans::is_explain(trimmed)?;
+            let mut candidate_plan = None;
+            let res = if let Some(before) = &baseline_plan {
+                plans::capture(&mut *session, trimmed).and_then(|after| {
+                    let verdict = plans::check(before, &after);
+                    candidate_plan = Some(after);
+                    verdict?;
+                    session.execute(trimmed)
+                })
+            } else {
+                session.execute(trimmed)
+            };
             let duration_us = u64::try_from(p_start.elapsed().as_micros()).unwrap_or(u64::MAX);
             match res {
                 Ok(out) => {
@@ -1024,6 +1057,8 @@ pub fn prove_migration_on_shadow(
                     };
                     probe_results.push(ShadowProbeResult {
                         sql: trimmed.to_owned(),
+                        baseline_plan,
+                        candidate_plan,
                         passed: true,
                         row_count: out.rows.len(),
                         rows: out.rows,
@@ -1037,6 +1072,8 @@ pub fn prove_migration_on_shadow(
                     all_passed = false;
                     probe_results.push(ShadowProbeResult {
                         sql: trimmed.to_owned(),
+                        baseline_plan,
+                        candidate_plan,
                         passed: false,
                         row_count: 0,
                         rows: Vec::new(),

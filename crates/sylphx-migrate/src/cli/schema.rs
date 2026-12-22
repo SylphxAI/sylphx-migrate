@@ -110,10 +110,10 @@ pub(super) fn run_prove(options: &ProveOptions) -> Result<ExitCode, String> {
     };
 
     let receipt = if let Some(dir) = &options.dir {
-        let files = Files::read(dir, Action::Prove, false)?;
+        let files = Selection::new(dir).load(Digests::Native)?;
         let request = ShadowProveRequest {
             target: ProveTarget::Migrations {
-                files: &files.migrations,
+                files: files.migrations(),
                 hasher: &NativeSha256,
             },
             current_schema_sql: None,

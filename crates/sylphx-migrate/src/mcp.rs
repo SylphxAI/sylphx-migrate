@@ -72,6 +72,24 @@ pub fn mcp_tools() -> Vec<McpToolDefinition> {
                         string_prop("Directory containing ordered SQL migration files."),
                     ),
                     (
+                        "legacy_lint_baseline",
+                        string_prop(
+                            "Path to reviewed filename/SHA-256 pins; verified before filtering.",
+                        ),
+                    ),
+                    (
+                        "allow_legacy_sequential_versions",
+                        bool_prop("Accept positive 1-7 digit SQLx IDs."),
+                    ),
+                    (
+                        "before",
+                        string_prop("Exclusive migration version ceiling."),
+                    ),
+                    (
+                        "through",
+                        string_prop("Inclusive migration version ceiling."),
+                    ),
+                    (
                         "allow_contract",
                         bool_prop("Permit Contract-phase operations."),
                     ),

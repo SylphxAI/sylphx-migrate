@@ -43,9 +43,8 @@ impl ReleaseSafety {
         history: &[RecordedRevision],
         policy: &ExecutionPolicy,
     ) -> Result<MigrationPlan, PlanningError> {
-        let (plan, _) = self.prepare(files, history, policy)?;
-        plan_release_execution(&plan, policy)?;
-        Ok(plan)
+        self.plan_counted(files, history, policy, VersionMode::Strict)
+            .map(|(plan, _)| plan)
     }
 
     /// Like [Self::plan], also admitting positive 1–7 digit SQLx versions.
@@ -56,10 +55,21 @@ impl ReleaseSafety {
         history: &[RecordedRevision],
         policy: &ExecutionPolicy,
     ) -> Result<MigrationPlan, PlanningError> {
-        let versions = VersionMode::LegacySqlx;
+        self.plan_counted(files, history, policy, VersionMode::LegacySqlx)
+            .map(|(plan, _)| plan)
+    }
+
+    // Keep the actual execution count for lint without running the planner twice.
+    pub(crate) fn plan_counted(
+        &self,
+        files: &[MigrationFile],
+        history: &[RecordedRevision],
+        policy: &ExecutionPolicy,
+        versions: VersionMode,
+    ) -> Result<(MigrationPlan, usize), PlanningError> {
         let (plan, _) = self.prepare_with_mode(files, history, policy, false, versions)?;
-        plan_execution_with_versions(&plan, policy, versions)?;
-        Ok(plan)
+        let units = plan_execution_with_versions(&plan, policy, versions)?.len();
+        Ok((plan, units))
     }
 
     pub(crate) fn prepare(

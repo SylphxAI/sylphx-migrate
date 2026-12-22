@@ -25,6 +25,7 @@ for pg in 17 18; do
     -e POSTGRES_PASSWORD="$PGPASSWORD" \
     -e POSTGRES_DB=app_test \
     -p 127.0.0.1:5432:5432 \
+    -p 127.0.0.1:15432:5432 \
     "postgres:${pg}" >/dev/null
 
   ready=0
@@ -37,6 +38,9 @@ for pg in 17 18; do
     sleep 1
   done
   test "$ready" -eq 1 || { echo "::error::postgres:${pg} failed readiness"; exit 1; }
+
+  # Online DDL fixtures refuse the default port; use the second loopback binding.
+  PGPORT=15432 cargo test --locked -p sylphx-migrate --features live-postgres --test live_online_ddl
 
   work=$(mktemp -d)
   # Fail closed and adopt data-migrate history without replay.
@@ -176,3 +180,28 @@ PY
   PG_CONTAINER=""
   echo "::endgroup::"
 done
+
+# Hosted Ubuntu supplies PostgreSQL, but its workspace need not support reflinks.
+if ! command -v mkfs.btrfs >/dev/null; then
+  sudo apt-get update -qq
+  sudo apt-get install -y --no-install-recommends btrfs-progs
+fi
+pg_bins=(/usr/lib/postgresql/*/bin)
+export PG_BINDIR="${pg_bins[-1]}"
+"$PG_BINDIR/initdb" --version
+"$PG_BINDIR/postgres" --version
+
+cow=$(mktemp -d)
+cleanup_cow() {
+  if mountpoint -q "$cow/fs"; then
+    sudo umount "$cow/fs" || return 1
+  fi
+  rm -rf "$cow"
+}
+trap cleanup_cow EXIT
+mkdir "$cow/fs"
+truncate -s 1G "$cow/disk"
+mkfs.btrfs -q "$cow/disk"
+sudo mount -t btrfs -o loop,nodev,nosuid "$cow/disk" "$cow/fs"
+sudo chown "$(id -u):$(id -g)" "$cow/fs"
+TMPDIR="$cow/fs" cargo test --locked -p sylphx-migrate --features live-postgres --test live_shadow_cow

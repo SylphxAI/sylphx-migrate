@@ -4,7 +4,9 @@
 use std::{fmt, net::SocketAddr, time::Duration};
 
 mod backfill;
+mod transaction;
 use backfill::{abort_job, execute_backfill_batches};
+use transaction::run_transaction;
 
 use sylphx_pgwire::TxStatus::{Idle, InTransaction};
 
@@ -402,6 +404,11 @@ fn validate_config(config: OnlineDdlConfig) -> Result<(), OnlineDdlError> {
     if config.batch_size == 0 || config.batch_size > 100_000 {
         return Err(OnlineDdlError::InvalidConfig(
             "batch_size must be in 1..=100000",
+        ));
+    }
+    if config.throttle_ms > 60_000 {
+        return Err(OnlineDdlError::InvalidConfig(
+            "throttle_ms must be in 0..=60000",
         ));
     }
     if config.lock_timeout_ms == 0 || config.lock_timeout_ms > 5_000 {
@@ -1108,6 +1115,9 @@ impl<'a> OnlineDdlExecutor<'a> {
         finish_online_writer(writer, result)
     }
 
+    // A single ledger Writer owns the session lease for the entire invocation,
+    // including commits, retry backoff and throttle sleeps. Never reconnect in
+    // place: only a new invocation may reacquire and read the durable checkpoint.
     fn acquire_writer(&self, config: OnlineDdlConfig) -> Result<Writer<'a>, OnlineDdlError> {
         let mut conn = Connection::connect(
             self.addr,
@@ -1343,33 +1353,32 @@ fn run_tx_step(
     step: &OnlineDdlStep,
     next_stage: OnlineDdlStage,
 ) -> Result<(), OnlineDdlError> {
-    conn.command("BEGIN", InTransaction, "BEGIN")?;
-    if let Some(sql) = stage_lock(&plan.table, step) {
-        conn.command(&sql, InTransaction, "LOCK TABLE")?;
-    }
-    for sql in &step.sql {
-        let res = conn.query(sql, InTransaction)?;
-        if step.stage == OnlineDdlStage::Validate && sql.trim_start().starts_with("SELECT count(*)")
-        {
-            let count = res
-                .rows
-                .first()
-                .and_then(|r| r.first())
-                .and_then(|cell| cell.as_ref())
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(u64::MAX);
-            if count != 0 {
-                conn.command("ROLLBACK", Idle, "ROLLBACK")?;
-                return Err(OnlineDdlError::CorruptJobState {
-                    detail: format!("validation found {count} unbackfilled rows"),
-                });
+    run_transaction(conn, |conn| {
+        if let Some(sql) = stage_lock(&plan.table, step) {
+            conn.command(&sql, InTransaction, "LOCK TABLE")?;
+        }
+        for sql in &step.sql {
+            let res = conn.query(sql, InTransaction)?;
+            if step.stage == OnlineDdlStage::Validate
+                && sql.trim_start().starts_with("SELECT count(*)")
+            {
+                let count = res
+                    .rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|cell| cell.as_ref())
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+                if count != 0 {
+                    return Err(OnlineDdlError::CorruptJobState {
+                        detail: format!("validation found {count} unbackfilled rows"),
+                    });
+                }
             }
         }
-    }
-    persist_stage(conn, plan, next_stage, InTransaction)?;
-    conn.command("COMMIT", Idle, "COMMIT")?;
-    Ok(())
+        persist_stage(conn, plan, next_stage, InTransaction)
+    })
 }
 
 fn persist_stage(

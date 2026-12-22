@@ -18,6 +18,7 @@ mod checksum;
 mod concurrent_index;
 mod declarative;
 mod dialect;
+pub mod directory;
 mod error;
 mod execution;
 mod filename;
