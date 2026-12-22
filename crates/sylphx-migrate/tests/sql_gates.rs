@@ -444,3 +444,9 @@ fn file_gate_uses_the_validated_contract_phase() {
         })
     );
 }
+
+#[test]
+fn resetting_statement_timeout_preserves_lock_timeout() {
+    let sql = format!("{LOCK} RESET statement_timeout; CREATE TABLE labels (id int);");
+    assert!(expand(&sql).is_empty());
+}
