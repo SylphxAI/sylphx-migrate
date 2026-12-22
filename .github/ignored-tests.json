@@ -2,6 +2,13 @@
   "schema_version": 1,
   "entries": [
     {
+      "path": "crates/sylphx-migrate/tests/live_pg/claims.rs",
+      "test": "staged_release_keeps_autocommit_units_in_order",
+      "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via live_pg_takeover --ignored against PostgreSQL 17 and 18.",
+      "reviewed_at": "2026-12-22",
+      "expires_at": "2027-03-19"
+    },
+    {
       "path": "crates/sylphx-migrate/tests/ledger_api.rs",
       "test": "guarded_execution_checks_optional_evidence_and_releases_writer",
       "reason": "Executed in Gate 5 (scripts/ci-live-postgres-e2e.sh) via --ignored against both live PostgreSQL 17 and 18.",
