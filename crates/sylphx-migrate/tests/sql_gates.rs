@@ -7,7 +7,7 @@ use sylphx_migrate::{
     plan_migrations,
 };
 
-const LOCK: &str = "SET lock_timeout = '3s';";
+const LOCK_TIMEOUT_SQL: &str = "SET lock_timeout = '3s';";
 
 fn expand(sql: &str) -> Vec<SafetyViolation> {
     lint_migration_sql(
@@ -107,7 +107,9 @@ fn expand_rejects_excessive_disabled_and_reset_lock_timeouts() {
         ("RESET ALL", 0),
     ] {
         assert_eq!(
-            expand(&format!("{LOCK} {setting}; CREATE TABLE labels (id int);")),
+            expand(&format!(
+                "{LOCK_TIMEOUT_SQL} {setting}; CREATE TABLE labels (id int);"
+            )),
             [SafetyViolation::LockTimeoutTooHigh {
                 configured_ms,
                 max_ms: 5_000
@@ -137,7 +139,7 @@ fn invalid_timeout_values_fail_closed_without_echoing_the_value() {
         "1 + 2",
     ] {
         let error = classify_sql_statements(
-            &format!("{LOCK} SET statement_timeout = {value};"),
+            &format!("{LOCK_TIMEOUT_SQL} SET statement_timeout = {value};"),
             &SqlLintOptions::default(),
         )
         .unwrap_err();
@@ -153,7 +155,9 @@ fn invalid_timeout_values_fail_closed_without_echoing_the_value() {
 #[test]
 fn expand_rejects_nonconcurrent_indexes() {
     assert_eq!(
-        expand(&format!("{LOCK} CREATE INDEX items_name ON items (name);")),
+        expand(&format!(
+            "{LOCK_TIMEOUT_SQL} CREATE INDEX items_name ON items (name);"
+        )),
         [SafetyViolation::NonConcurrentIndexInExpand],
     );
 }
@@ -169,7 +173,7 @@ fn summary_flagged_drops_and_column_type_changes_are_contract_only() {
         ("DROP INDEX CONCURRENTLY archive.a_idx", 1),
         ("DROP SCHEMA old CASCADE", 1),
     ] {
-        let sql = format!("{LOCK} {ddl};");
+        let sql = format!("{LOCK_TIMEOUT_SQL} {ddl};");
         let violations = expand(&sql);
         assert_eq!(violations.len(), count, "{ddl}: {violations:?}");
         assert!(
@@ -231,7 +235,7 @@ fn destructive_table_targets_and_mixed_alter_actions_keep_source_order() {
 #[test]
 fn tenant_columns_need_rls_but_constraint_names_do_not() {
     let sql = format!(
-        "{LOCK} CREATE TABLE events (org_id int); CREATE TABLE logs (tenant_id int);
+        "{LOCK_TIMEOUT_SQL} CREATE TABLE events (org_id int); CREATE TABLE logs (tenant_id int);
         CREATE TABLE archives (project_id int);
         CREATE TABLE statuses (id int, CONSTRAINT tenant_id CHECK (id > 0));
         ALTER TABLE elsewhere.events ENABLE ROW LEVEL SECURITY;
@@ -251,14 +255,19 @@ fn tenant_columns_need_rls_but_constraint_names_do_not() {
             },
         ]
     );
-    assert!(expand(&format!("{LOCK} CREATE TABLE statuses (id int);")).is_empty());
+    assert!(
+        expand(&format!(
+            "{LOCK_TIMEOUT_SQL} CREATE TABLE statuses (id int);"
+        ))
+        .is_empty()
+    );
 }
 
 #[test]
 fn caller_can_replace_tenant_keys_and_default_schema() {
     let options = SqlLintOptions::new(vec!["ACCOUNT_KEY".into()], "Archive");
     let sql = format!(
-        "{LOCK} CREATE TABLE events (\"Account_Key\" bigint);
+        "{LOCK_TIMEOUT_SQL} CREATE TABLE events (\"Account_Key\" bigint);
         ALTER TABLE archive.events ENABLE ROW LEVEL SECURITY;
         CREATE TABLE lookup (org_id bigint);"
     );
@@ -272,7 +281,7 @@ fn caller_can_replace_tenant_keys_and_default_schema() {
         .unwrap()
         .is_empty()
     );
-    let sql = format!("{LOCK} CREATE TABLE events (account_key bigint);");
+    let sql = format!("{LOCK_TIMEOUT_SQL} CREATE TABLE events (account_key bigint);");
     assert_eq!(
         lint_migration_sql(
             ReleasePhase::Expand,
@@ -290,7 +299,7 @@ fn caller_can_replace_tenant_keys_and_default_schema() {
 #[test]
 fn quoted_relation_names_do_not_alias_different_tables() {
     let sql = format!(
-        r#"{LOCK}
+        r#"{LOCK_TIMEOUT_SQL}
         CREATE TABLE "Events" (org_id int);
         CREATE TABLE "a.b".c (org_id int);
         ALTER TABLE public.events ENABLE ROW LEVEL SECURITY;
@@ -447,6 +456,6 @@ fn file_gate_uses_the_validated_contract_phase() {
 
 #[test]
 fn resetting_statement_timeout_preserves_lock_timeout() {
-    let sql = format!("{LOCK} RESET statement_timeout; CREATE TABLE labels (id int);");
+    let sql = format!("{LOCK_TIMEOUT_SQL} RESET statement_timeout; CREATE TABLE labels (id int);");
     assert!(expand(&sql).is_empty());
 }
