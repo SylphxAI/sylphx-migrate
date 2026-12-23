@@ -168,14 +168,16 @@ pub use report::*;
 
 /// Scheduling evidence for checksum-reviewed history only. Recognizes an exact
 /// `-- sylphx:contract` line (case insensitive, anywhere, even in a body) or
-/// the initial `-- migrate:phase contract` header. `None` means unmarked, not
+/// the initial `-- migrate:phase contract` header, or a historical `-- contract:`
+/// provenance line. `None` means unmarked, not
 /// safe to expand. Does not verify a pin, classify SQL or authorize execution.
 #[must_use]
 pub fn reviewed_phase(sql: &str) -> Option<MigrationPhase> {
     (has_contract_phase_header(sql)
-        || sql
-            .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case("-- sylphx:contract")))
+        || sql.lines().any(|line| {
+            let line = line.trim();
+            line.eq_ignore_ascii_case("-- sylphx:contract") || line.starts_with("-- contract:")
+        }))
     .then_some(MigrationPhase::Contract)
 }
 

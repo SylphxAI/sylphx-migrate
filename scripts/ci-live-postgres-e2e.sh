@@ -94,6 +94,45 @@ for pg in 17 18; do
   if run_mig import-data-migrate; then exit 1; fi
   test "$(sql "SELECT count(*) FROM $native WHERE statement_approvals IS NULL AND concurrent_index_table_oid IS NULL")" = 1
 
+  # Frozen sequential history: keep the original marker INSERT and the
+  # existing account identity. Only the reviewed contract may run it.
+  createdb sequential_test
+  PGDATABASE=sequential_test
+  mig_dir="$work/sequential"
+  mkdir "$mig_dir"
+  cat > "$mig_dir/0018_initial.sql" <<'SQL'
+CREATE TABLE accounts (id uuid PRIMARY KEY, label text NOT NULL, external_id text UNIQUE);
+CREATE TABLE schema_version (version integer PRIMARY KEY);
+CREATE TABLE obsolete (id integer PRIMARY KEY);
+INSERT INTO schema_version (version) VALUES (18);
+SQL
+  opts=(--allow-legacy-sequential-versions)
+  run_mig apply "${opts[@]}"
+  sql "INSERT INTO accounts VALUES ('018f0100-0000-7000-8000-000000000051', 'Canary', 'ref-00018')"
+  prior=$(sql "SELECT * FROM $native WHERE version=18")
+  file="$mig_dir/0051_retire.sql"
+  cat > "$file" <<'SQL'
+SET lock_timeout = '5s';
+-- contract: retired unused table after drain
+DROP TABLE IF EXISTS obsolete;
+INSERT INTO schema_version (version) VALUES (51) ON CONFLICT DO NOTHING;
+SQL
+  sha=$(sha256sum "$file" | cut -d' ' -f1)
+  echo "[{\"file\":\"0051_retire.sql\",\"sha256\":\"$sha\",\"findings\":[],\"engine_finding\":\"MIG105\",\"justification\":\"unused table after drain\"}]" > "$work/pin.json"
+  if run_mig apply "${opts[@]}" --allow-contract; then exit 1; fi
+  opts+=(--legacy-lint-baseline "$work/pin.json")
+  if run_mig apply "${opts[@]}"; then exit 1; fi
+  run_mig apply "${opts[@]}" --phase expand | grep -F 'applied=0 already_applied=1 units_executed=0'
+  run_mig apply "${opts[@]}" --phase contract | grep -F 'applied=1 already_applied=1 units_executed=1'
+  run_mig apply "${opts[@]}" --phase contract | grep -F 'applied=0 already_applied=2 units_executed=0'
+  test "$(sql 'SELECT * FROM accounts')" = '018f0100-0000-7000-8000-000000000051|Canary|ref-00018'
+  test "$(sql 'SELECT version FROM schema_version ORDER BY version')" = $'18\n51'
+  test "$(sql "SELECT to_regclass('obsolete') IS NULL")" = t
+  test "$(sql "SELECT * FROM $native WHERE version=18")" = "$prior"
+  test "$(sql "SELECT checksum FROM $native WHERE version=51 AND completed")" = "$sha"
+  PGDATABASE=legacy_test
+  mig_dir="$work/legacy-migs"
+
   # Verify crash recovery, restricted takeover and logical replication.
   unset PGDATABASE
   psql -X -v ON_ERROR_STOP=1 -d app_test -c "ALTER SYSTEM SET wal_level = logical"

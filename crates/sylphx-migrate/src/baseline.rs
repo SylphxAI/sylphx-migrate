@@ -76,7 +76,9 @@ impl Pin {
         if let Some(expected) = self.engine_finding {
             // Replay strict admission on the unpinned file, regardless of the live
             // phase filter, authorization or ledger. Never trust a supplied rule.
-            let result = ReleaseSafety::default().plan(
+            // Short identities have already passed the opt-in filename gate. Recheck
+            // their SQL with the same version policy, not as invalid timestamps.
+            let result = ReleaseSafety::default().plan_with_legacy_sequential_versions(
                 std::slice::from_ref(file),
                 &[],
                 &ExecutionPolicy::default(),
