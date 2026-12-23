@@ -350,6 +350,7 @@ fn scan_phases(statements: &[Statement]) -> Result<(bool, Option<FirstContract>)
                 | Ddl::AlterPolicy(_)
                 | Ddl::Rule(..)
                 | Ddl::Trigger(_)
+                | Ddl::RenameTrigger { .. }
                 | Ddl::CreateUserMapping { .. }
                 | Ddl::AlterUserMapping { .. }
                 | Ddl::DropUserMapping { .. }
@@ -396,7 +397,6 @@ fn scan_phases(statements: &[Statement]) -> Result<(bool, Option<FirstContract>)
                 | Ddl::Reindex(..)
                 | Ddl::ReindexTable(..)
                 | Ddl::ReindexSchema(..)
-                | Ddl::RenameTrigger { .. }
                 | Ddl::RenameRule { .. } => {
                     return Err(index + 1);
                 }
@@ -592,6 +592,18 @@ mod tests {
         )
         .unwrap();
         classify_migration_phase(&file, &ReleasePhasePolicy::default())
+    }
+
+    #[test]
+    fn renaming_a_trigger_requires_contract() {
+        let rename = "ALTER TRIGGER audit ON app.t RENAME TO audit_v2";
+        assert_eq!(phase(rename), Ok(Some(Contract)));
+        assert!(matches!(
+            phase(&format!(
+                "CREATE TABLE app.t (i int); CREATE TRIGGER audit AFTER INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.log_row(); {rename}"
+            )),
+            Err(PlanningError::MixedPhasesInFile { .. })
+        ));
     }
 
     #[test]
