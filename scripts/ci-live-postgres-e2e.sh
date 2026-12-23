@@ -94,6 +94,8 @@ for pg in 17 18; do
   if run_mig import-data-migrate; then exit 1; fi
   test "$(sql "SELECT count(*) FROM $native WHERE statement_approvals IS NULL AND concurrent_index_table_oid IS NULL")" = 1
 
+  source scripts/ci-ledger-takeover.sh
+
   # Frozen sequential history: keep the original marker INSERT and the
   # existing account identity. Only the reviewed contract may run it.
   createdb sequential_test
