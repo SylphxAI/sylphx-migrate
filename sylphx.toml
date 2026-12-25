@@ -1,6 +1,6 @@
 [ci]
 standard = "5-gate"
-classes = ["release"]
+classes = ["release", "deep_verify"]
 formal = "lean4"
 formal_oracle = "formal/migrate-oracle/OracleMain.lean"
 formal_differential_test = "crates/sylphx-migrate/tests/lean_differential.rs"
